@@ -84,8 +84,12 @@ function findingScore(issue, selected, sourceSha256) {
   if (issue.startLine === start && issue.endLine === end) return 2;
   // The official detector can report the declaration as a single location,
   // while the label also records the method's full inclusive range.
-  if (["@extrulesproject/feature-envy-check", "@extrulesproject/long-method-check"].includes(m.rule) &&
-      symbol && issue.message === m.message && m.line === start && end > start &&
+  const max = message => /\bMax:\s*(\d+)\s*\)/.exec(message)?.[1];
+  const samePointDiagnostic = m.rule === "@extrulesproject/feature-envy-check"
+    ? !!envyTarget(m.message)
+    : m.rule === "@extrulesproject/long-method-check" &&
+      (issue.message === m.message || (!!max(m.message) && max(issue.message) === max(m.message)));
+  if (samePointDiagnostic && symbol && m.line === start && end > start &&
       issue.startLine === start && issue.endLine === start) return 1;
   // Older switch reports counted from the method declaration. Compare the live
   // detector's enclosing method, diagnostic and relative line, never proximity.
