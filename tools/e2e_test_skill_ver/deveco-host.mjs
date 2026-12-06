@@ -13,6 +13,8 @@ function knownHostError(message) {
     return "DevEco 找不到指定模型，请用 deveco models 核对模型名称及服务商配置";
   if (/invalid api key|unauthori[sz]ed|authentication failed|API key (?:is )?(?:missing|invalid)/i.test(message))
     return "DevEco 模型认证失败，请检查对应服务商的凭据";
+  if (/达到速率限制|too many requests|rate.limit|"statusCode"\s*:\s*429/i.test(message))
+    return "DevEco 模型服务触发速率限制，请降低请求并发后补跑本条";
   if (/ECONNREFUSED|ENOTFOUND|fetch failed|network error/i.test(message))
     return "DevEco 无法连接模型端点，请检查服务地址和网络";
 }

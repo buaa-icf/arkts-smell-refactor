@@ -82,6 +82,11 @@ function findingScore(issue, selected, sourceSha256) {
   if ((symbol ? issue.symbol !== symbol : issue.message !== m.message) ||
       (envyTarget(m.message) && envyTarget(issue.message) !== envyTarget(m.message))) return 0;
   if (issue.startLine === start && issue.endLine === end) return 2;
+  // The official detector can report the declaration as a single location,
+  // while the label also records the method's full inclusive range.
+  if (["@extrulesproject/feature-envy-check", "@extrulesproject/long-method-check"].includes(m.rule) &&
+      symbol && issue.message === m.message && m.line === start && end > start &&
+      issue.startLine === start && issue.endLine === start) return 1;
   // Older switch reports counted from the method declaration. Compare the live
   // detector's enclosing method, diagnostic and relative line, never proximity.
   return m.rule === "@extrulesproject/switch-statement-check" && symbol && issue.message === m.message &&
