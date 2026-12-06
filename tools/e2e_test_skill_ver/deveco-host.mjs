@@ -98,6 +98,8 @@ function buildPrompt(o) {
       "重复代码须匹配主文件与对端文件、两侧起始行、克隆类型及清单中给出的成员名。优先选两边区间完全相同的一项。如果当前检测缩短了区间，只接受两边起始行不变、结束行均在原区间内且命中唯一的一项。",
     ] : []),
     "本次调用的 Skill 启动脚本：" + o.launcher,
+    "需要重定向长输出或写临时 JSON 时，只使用这个已授权的目录：" + JSON.stringify(path.join(o.outputDirectory, "tmp")) +
+      "。不要根据工程路径推测其他临时目录。",
     "每条 Skill 命令共用 --project " + JSON.stringify(o.project) + " --runs " + JSON.stringify(o.runs) +
       (o.config ? " --config " + JSON.stringify(o.config) : "") + "。路径按当前 shell 正确转义。",
     "先 doctor，再执行 " + scan + "。我已选择上面这一处。请使用本次 scan 的 responseFile 和该命中的 issueId，" +
