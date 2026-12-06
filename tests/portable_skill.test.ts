@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import { fixture } from "./helpers.js";
 import { writeJson, writeText } from "../src/utils.js";
 import {
@@ -95,6 +96,36 @@ test("missing dependency stops scan before bridge execution and names the requir
   assert.equal(output.length, 1);
   assert.equal(JSON.parse(output[0]).result.missing[0].name, "ArkTS SDK");
   assert.equal(JSON.parse(output[0]).result.stop, true);
+});
+
+test("a headless batch invocation binds project, logs and tools even if the model omits the flags", async t => {
+  const base = fixture(t), root = project(base, "Batch project");
+  const other = project(base, "Other project"), runs = path.join(base, "runs");
+  const settings = path.join(base, "tools.json");
+  writeJson(settings, { linterMode: "skip" });
+  const env = { ARKTS_BATCH_RECOVERY_TOKEN: randomUUID(), ARKTS_BATCH_PROJECT_ROOT: root,
+    ARKTS_BATCH_RUNS_ROOT: runs, ARKTS_BATCH_TOOL_CONFIG: settings };
+  const saved = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]));
+  Object.assign(process.env, env);
+  t.after(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const output: string[] = [];
+  const options = { runtimeRoot: base, directory: base, stdout: (line: string) => output.push(line),
+    inspect: async (config: PluginConfig) => {
+      assert.equal(config.projectRoot, root);
+      assert.equal(config.runs, runs);
+      assert.equal(config.linterMode, "skip");
+      return pass;
+    } };
+  assert.equal(await runPortableSkill(["doctor"], options), 0);
+  for (const [flag, wrong] of [["--project", other], ["--runs", path.join(base, "other-runs")], ["--config", path.join(base, "other.json")]]) {
+    assert.equal(await runPortableSkill(["doctor", flag, wrong], options), 3);
+    assert.match(JSON.parse(output.at(-1)!).result.missing[0].reason, /固定路径不一致/);
+  }
 });
 
 test("history remains available without model/SDK preflight, using the explicit project", async (t) => {

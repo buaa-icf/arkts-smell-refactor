@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { batchRecoveryOwner } from "./batch_owner.js";
 import { loadConfig, type PluginConfig } from "./client/config.js";
 import { runSkill, type SkillOptions } from "./skill.js";
 import {
@@ -156,6 +157,19 @@ export async function runPortableSkill(
         throw new Error("独立 Skill 使用包内后端，不接受 --backend。");
       if (!["--config", "--project", "--runs"].includes(key))
         forwarded.push(key, value);
+    }
+    if (batchRecoveryOwner()) {
+      for (const [flag, name] of [
+        ["--project", "ARKTS_BATCH_PROJECT_ROOT"],
+        ["--runs", "ARKTS_BATCH_RUNS_ROOT"],
+        ["--config", "ARKTS_BATCH_TOOL_CONFIG"],
+      ]) {
+        const expected = process.env[name];
+        if (expected === undefined) continue;
+        if (!isAbsolute(expected) || (flags[flag] && relative(expected, resolve(directory, flags[flag])) !== ""))
+          throw new Error(`${flag} 与本批测样例的固定路径不一致。`);
+        flags[flag] = expected;
+      }
     }
     projectRoot = findProject(
       flags["--project"]
