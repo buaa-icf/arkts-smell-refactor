@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Json, CommandResult } from "../models.js";
 import { taskFromJson } from "../models.js";
+import { batchRecoveryOwner } from "../batch_owner.js";
 import { hash, isTest, readJson, readText, writeJson, writeText } from "../utils.js";
 import { freshCopy, syncProductionChanges } from "../workspace.js";
 import { relocateFrozenTestPlan } from "../test_plan.js";
@@ -83,7 +84,7 @@ export async function validateWorkspace(
     throw error;
   }
   try {
-    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, runDirectory: run }));
+    fs.writeFileSync(lock, JSON.stringify({ ...(batchRecoveryOwner() ?? { pid: process.pid }), runDirectory: run }));
     // Reload under the lock so two processes cannot consume the same attempt.
     const current = readJson(path.join(workspaceRun, "workspace.json"));
     if (!same(current, workspace)) throw new BridgeError("WORKSPACE_CHANGED", "工作区状态已变化，请重新读取");

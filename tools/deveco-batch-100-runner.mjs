@@ -296,14 +296,30 @@ function recoverBackendRecords(state) {
   }
   regular(state.runs, true);
   const records = [];
+  function legacyValidationToken(file, row) {
+    const workspace = path.dirname(file), run = row?.runDirectory;
+    if (path.basename(file) !== ".validate.lock" || typeof run !== "string" ||
+        !samePath(path.dirname(run), state.runs) || !uuid.test(path.basename(run))) return undefined;
+    const ownerFile = path.join(run, "session.json"), workspaceFile = path.join(workspace, "workspace.json");
+    regular(run, true);
+    regular(ownerFile);
+    regular(workspaceFile);
+    const owner = readJson(ownerFile), manifest = readJson(workspaceFile);
+    if (owner.pid === row.pid && owner.method === "task.validateWorkspace" &&
+        ["RUNNING", "INTERRUPTED"].includes(owner.state) && owner.runId === path.basename(run) &&
+        samePath(owner.projectRoot, state.project) && samePath(manifest.originalRoot, state.project) &&
+        manifest.workspaceId === path.basename(workspace) && manifest.taskHandle === owner.taskHandle)
+      return owner.batchRecoveryToken;
+  }
   function stale(file, session = false) {
     regular(file);
     const text = fs.readFileSync(file, "utf8");
     let row;
     try { row = JSON.parse(text); } catch { throw manual(file); }
     if (session && row?.state !== "RUNNING") return;
-    if (!uuid.test(state.recoveryToken ?? "") || row?.batchRecoveryToken !== state.recoveryToken ||
-        !Number.isSafeInteger(row.pid) || row.pid < 1) throw manual(file);
+    if (!uuid.test(state.recoveryToken ?? "") || !Number.isSafeInteger(row?.pid) || row.pid < 1 ||
+        (row.batchRecoveryToken ?? (!session ? legacyValidationToken(file, row) : undefined)) !== state.recoveryToken)
+      throw manual(file);
     if (processAlive(row.pid)) throw new Error(`相关进程仍在运行或不可检查（PID ${row.pid}），未处理：${file}`);
     if (session && (!samePath(row.projectRoot, state.project) || row.runId !== path.basename(path.dirname(file)) ||
         !["scan.start", "task.prepare", "task.openWorkspace", "task.validateWorkspace", "task.execute", "task.validateCandidate", "task.validateApplied"].includes(row.method) ||
