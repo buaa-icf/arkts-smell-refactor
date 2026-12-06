@@ -15,6 +15,8 @@ function knownHostError(message) {
     return "DevEco 模型认证失败，请检查对应服务商的凭据";
   if (/达到速率限制|too many requests|rate.limit|"statusCode"\s*:\s*429/i.test(message))
     return "DevEco 模型服务触发速率限制，请降低请求并发后补跑本条";
+  if (/permission requested:\s*external_directory.*auto-rejecting/i.test(message))
+    return "DevEco 非交互会话拒绝了外部目录权限，详见宿主日志";
   if (/ECONNREFUSED|ENOTFOUND|fetch failed|network error/i.test(message))
     return "DevEco 无法连接模型端点，请检查服务地址和网络";
 }
@@ -30,6 +32,11 @@ function inspectHost(spawn, command, what, project, env) {
 
 function hostEnvironment(options, skillRoot, spawn) {
   const env = { ...process.env };
+  const scratch = path.join(options.outputDirectory, "tmp");
+  fs.mkdirSync(scratch);
+  for (const key of Object.keys(env))
+    if (["TEMP", "TMP", "TMPDIR"].includes(key.toUpperCase())) delete env[key];
+  Object.assign(env, { TEMP: scratch, TMP: scratch, TMPDIR: scratch });
   let config;
   try { config = JSON.parse(env.DEVECO_CONFIG_CONTENT?.trim() || "{}"); }
   catch { throw new Error("DEVECO_CONFIG_CONTENT 必须是有效的 JSON 对象"); }
@@ -60,7 +67,7 @@ function hostEnvironment(options, skillRoot, spawn) {
   if (!hasDeny(external) && !hasDeny(effective["*"]) && process.env.DEVECO_PERMISSION === undefined) {
     const permission = typeof effective === "string" ? { "*": effective } : effective;
     const allowed = typeof external === "string" ? { "*": external } : { ...external };
-    for (const directory of new Set([options.outputDirectory, skillRoot, loadedRoot])) {
+    for (const directory of new Set([options.outputDirectory, scratch, skillRoot, loadedRoot])) {
       if (/[?*]/.test(directory)) throw new Error("DevEco 权限路径包含通配符：" + directory);
       const base = fs.realpathSync.native(directory);
       allowed[path.join(base, "*")] = "allow";
@@ -224,8 +231,9 @@ export async function runDevecoCase(o) {
     try { process.kill(-child.pid, 0); treeStopped = false; } catch (e) { treeStopped = e.code === "ESRCH"; }
   }
   const evidence = await hostEvidence(eventsFile, skillRoot);
+  const hostFailure = evidence.incomplete && knownHostError(fs.readFileSync(stderrFile, "utf8"));
   const reason = error || (timedOut ? "外层 DevEco 会话超时" : stopped ? "外层 DevEco 会话已中断" :
-    evidence.eventError || (code !== 0 ? "外层 DevEco 未正常退出" : evidence.incomplete ? "宿主会话缺少完整终止事件" :
+    evidence.eventError || hostFailure || (code !== 0 ? "外层 DevEco 未正常退出" : evidence.incomplete ? "宿主会话缺少完整终止事件" :
       !evidence.skillLoaded ? "未确认宿主加载指定版本的 arkts-smell-refactor Skill" : undefined));
   const result = { ...evidence, code, signal, timedOut, stopped, treeStopped, reason, eventsFile, stderrFile, promptFile, reportFile };
   fs.writeFileSync(reportFile, JSON.stringify(result, null, 2) + "\n", { flag: "wx" });
