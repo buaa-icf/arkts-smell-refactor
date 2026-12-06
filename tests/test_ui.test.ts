@@ -142,6 +142,18 @@ test("044 控件查找失败只能采用实际报错的 ID", (t) => {
   assert.deepEqual(matched.testAttribution[0].evidence.map((e: any) => e.uiId), ["destination_value"]);
 });
 
+test("明确报错的 UI ID 只和该 ID 的冻结证据匹配", t => {
+  const p = setup(t);
+  freezeTestPlan(p.taskDir, p.source);
+  const lookup = (id: string) => fail(p, ["swap cities"], "Unable to find id: " + id);
+  const host = lookup("agreement_test_host_anchor");
+  assert.equal(host.repairable, false);
+  assert.deepEqual(host.testAttribution, []);
+  const owned = lookup("destination_value");
+  assert.equal(owned.repairable, true);
+  assert.deepEqual(owned.testAttribution[0].evidence.map((e: any) => e.uiId), ["destination_value"]);
+});
+
 test("重复组件 ID 和重复用例名不建立关联", (t) => {
   const p = setup(t);
   writeText(

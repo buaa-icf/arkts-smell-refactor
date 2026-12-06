@@ -14,6 +14,10 @@ if (sourceArg < 0 || !process.argv[sourceArg + 1])
   );
 const source = path.resolve(process.argv[sourceArg + 1]),
   template = path.join(root, "tools/homecheck-runtime");
+const sourceRevision = spawnSync("git", ["-C", source, "rev-parse", "HEAD"], {
+  encoding: "utf8",
+  windowsHide: true,
+});
 const stage = fs.mkdtempSync(path.join(root, ".test-tmp-homecheck-package-"));
 const packageDir = path.join(stage, "package");
 fs.cpSync(template, packageDir, { recursive: true });
@@ -182,6 +186,7 @@ fs.writeFileSync(
     {
       schemaVersion: "1.0",
       runtimeVersion: pkg.version,
+      ...(sourceRevision.status === 0 && { sourceCommit: sourceRevision.stdout.trim() }),
       ...versions,
       rulesSha256: digest(path.join(packageDir, "rules/lib")),
       dependenciesSha256: digest(path.join(packageDir, "node_modules")),

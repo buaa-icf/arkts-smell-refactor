@@ -1,10 +1,12 @@
 import fs from "node:fs";
+import { batchRecoveryOwner } from "../batch_owner.js";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { Json } from "../models.js";
 import {
   hash,
+  ignoredProjectEntry,
   isDir,
   isFile,
   readJson,
@@ -26,6 +28,7 @@ export const IGNORED = new Set([
   ".git",
   ".idea",
   ".hvigor",
+  ".homegraph",
   ".cache",
   ".test",
   "build",
@@ -89,7 +92,7 @@ export function projectFiles(root: string, tests = false): string[] {
   function visit(dir: string): void {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (
-        IGNORED.has(entry.name) ||
+        ignoredProjectEntry(dir, entry, IGNORED) ||
         (!tests && ["test", "ohosTest"].includes(entry.name))
       )
         continue;
@@ -155,7 +158,7 @@ export function snapshot(root: string): Record<string, string> {
     for (const entry of fs
       .readdirSync(dir, { withFileTypes: true })
       .sort((a, b) => a.name.localeCompare(b.name))) {
-      if (IGNORED.has(entry.name)) continue;
+      if (ignoredProjectEntry(dir, entry, IGNORED)) continue;
       const p = path.join(dir, entry.name);
       if (entry.isSymbolicLink())
         throw new BridgeError(
@@ -193,7 +196,7 @@ export function copyProject(source: string, destination: string): void {
   fs.mkdirSync(destination, { recursive: true });
   function copyDirectories(dir: string): void {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (IGNORED.has(entry.name)) continue;
+      if (ignoredProjectEntry(dir, entry, IGNORED)) continue;
       if (entry.isDirectory()) {
         const sourceDir = path.join(dir, entry.name);
         fs.mkdirSync(path.join(destination, relative(sourceDir, source)), {
@@ -340,6 +343,7 @@ export class BridgeContext {
       method,
       startedAt: new Date().toISOString(),
       state: "RUNNING",
+      ...batchRecoveryOwner(),
     });
     this.emit("run.started", { runId: path.basename(run), runDirectory: run });
     return run;

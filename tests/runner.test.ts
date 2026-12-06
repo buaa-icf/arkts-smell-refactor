@@ -127,6 +127,8 @@ test("首轮 Agent 失败时不执行后续门禁", async (t) => {
 test("并行任一失败会取消同组慢任务，不运行 Test 和 Review", async (t) => {
   const dir = setupTask(fixture(t)),
     c = goodConfig();
+  // Measure cancellation of this group, without timing three subsequent repair attempts.
+  c.maxRepairAttempts = 0;
   c.gates!.smell = spec("process.exit(1)");
   c.gates!.build = spec("setTimeout(()=>process.exit(0), 30000)");
   const begin = now(),
@@ -198,6 +200,29 @@ test("格式修复后的语义 FAIL 保留问题并进入代码返修", async (t
   assert.equal(failure.issues[0].reason, "lost guard");
   assert.equal(failure.issues[0].requiredFix, "Restore guard");
   assert.match(readText(path.join(dir, "repair-prompt-1.md")), /Restore guard/);
+});
+
+test("EPIPE 后的 PASS 文本只触发评审重试；持续异常保留候选并阻塞", async t => {
+  for (const recover of [true, false]) {
+    const dir = setupTask(fixture(t)), config = goodConfig();
+    config.reviewAgent = spec([
+      "const fs = require('node:fs')",
+      "console.log(JSON.stringify({verdict:'PASS',issues:[]}))",
+      "const retried = fs.existsSync('review-count')",
+      "fs.appendFileSync('review-count','x')",
+      `if (!retried || !${recover}) { console.error('EPIPE: broken pipe, write'); process.exitCode = 1 }`,
+    ].join(";"), { cwd: "{task_dir}", maxEnvironmentRetries: 1, retryDelaySeconds: 0 });
+    config.gates!.test = spec("require('node:fs').appendFileSync('test-count','x')", { cwd: "{task_dir}" });
+    const result = await executePipeline(dir, config);
+    assert.equal(result.verdict, recover ? "PASS" : "BLOCKED");
+    assert.equal(result.reviewRetries, 1);
+    assert.equal(result.repairAttempts, 0);
+    assert.equal(readText(path.join(dir, "test-count")), "x");
+    assert.equal(readText(path.join(dir, "review-count")), "xx");
+    assert.equal(result.steps.find((s: any) => s.name === "review-agent").status, "BLOCKED");
+    assert.equal(fs.existsSync(path.join(dir, "review.json")), false);
+    assert.equal(fs.existsSync(path.join(dir, "review-retry-1.json")), recover);
+  }
 });
 
 test("格式修复识别正确的返修和环境重试评审轮次", (t) => {

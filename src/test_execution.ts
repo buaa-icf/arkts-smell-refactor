@@ -80,6 +80,27 @@ export function parseHypiumCases(file: string): HypiumCase[] {
   }
   return cases;
 }
+
+function applicationCrashEvidence(artifacts: string): Json | undefined {
+  const report = path.join(artifacts, "test_result.txt");
+  const coverage = path.join(artifacts, "coverage.log");
+  if (!isFile(report) || !isFile(coverage)) return;
+  const log = readText(coverage);
+  const finalCode = [...log.matchAll(/TestFinished-ResultCode:\s*(-?\d+)/g)].at(-1)?.[1];
+  const finalMessage = [...log.matchAll(/TestFinished-ResultMsg:[ \t]*([^\r\n]+)/g)].at(-1)?.[1];
+  if (finalCode !== "-1" || !/^App died\b/.test(finalMessage ?? "")) return;
+  let suite = "", activeTest = "";
+  for (const line of readText(report).split(/\r?\n/)) {
+    if (line.startsWith("class=")) { suite = line.slice(6).trim(); activeTest = ""; }
+    else if (line.startsWith("test=")) activeTest = line.slice(5).trim();
+    else if (line.startsWith("result=")) activeTest = "";
+  }
+  if (!suite || !activeTest) return;
+  return { status: "FAIL", classification: "TEST_APPLICATION_CRASH",
+    reason: `设备报告应用崩溃，用例未完成：${suite}.${activeTest}`,
+    failedCases: [{ suite, name: activeTest, result: "ApplicationCrash", details: finalMessage }],
+  };
+}
 export const failedHypiumCases = (cases: HypiumCase[]) =>
   cases.filter(
     (c) =>
@@ -283,6 +304,11 @@ export async function runTestPlan(
         ...(testCompileFailure ? { classification: "TEST_SOURCE_COMPILE_FAILURE", diagnostics } : {}),
         reason: `Hvigor exited with code ${run.code}; ${blocker?.reason ?? (testCompileFailure ? diagnostics[0].message : evidence.reason)}`,
       };
+    }
+    if (job.kind === "instrument" && evidence.status === "BLOCKED" &&
+        !monitor.signal.aborted && !run.error && run.code === 0) {
+      const crash = applicationCrashEvidence(artifacts);
+      if (crash) evidence = { ...evidence, ...crash };
     }
     if (job.kind === "instrument" && evidence.status === "PASS") {
       const log = path.join(artifacts, "coverage.log"),

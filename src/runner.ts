@@ -398,14 +398,18 @@ export function buildFailureReport(
         if (job.evidenceFiles["test_result.txt"])
           for (const c of failedHypiumCases(
             parseHypiumCases(job.evidenceFiles["test_result.txt"]),
-          ))
+          )) {
+            const missingId = missingTestSelector(c.details);
             cases.push({
               ...c,
-              uiEvidence: frozenUiFailureEvidence(taskDir, job, c, changes),
+              missingId,
+              uiEvidence: frozenUiFailureEvidence(taskDir, job, c, changes)
+                .filter(e => !missingId || e.uiId === missingId),
               targeted:
                 job.selectionReason === "target-named-suite" &&
                 (job.expectedSuites ?? []).includes(c.suite),
             });
+          }
       if (cases.length) {
         hasCaseEvidence = true;
         const formatted = (c: Json) =>

@@ -1,6 +1,12 @@
 # ArkTS 代码异味重构与验证工具
 
-`deveco-plugin/` 包含 DevEco Studio 的 Java 插件，`opencode-plugin/` 包含 DevEco Code／OpenCode 的原生终端工作台。两者均通过 Node JSONL 桥接调用本仓库 TypeScript 后端。下文命令用于后端 CLI；TUI 的配置、`/arkts` 入口、候选 Diff、确认应用及回滚流程见 [TUI 使用说明](opencode-plugin/docs/usage-and-validation.md)。
+**安装 Skill（Windows）：** 下载发行 ZIP → 完整解压 → 双击根目录的 **install.bat** → 重启 DevEco Code，在业务工程中加载 arkts-smell-refactor。需要 PATH 中可用的 Node.js **20.19+**；缺失或版本过低时会提示并结束。已有安装会自动备份升级，保留工具设置。安装和运行使用批处理及包内 JavaScript，**无需 TypeScript、npm 或开发仓库**。详见 [安装向导](skills/arkts-smell-refactor/INSTALL.txt) 和 [Skill 使用说明](skill-adapter/README.md)。
+
+[Skill 对话方案（试验版）](skill-adapter/README.md) 由外层 DevEco Code 调度重构和返修子 Agent，共享后端提供编辑副本、验收、独立审查及应用/回滚。目标工程由当前目录或 --project 选择；流程首先预检，缺少 SDK、工具或审查模型配置时报告并终止。
+
+Skill 在每轮验收完成后回收构建缓存，外层在所有子任务停止且不再返修时执行 `finish --task <taskHandle>`，回收重复工程副本。保留一份完整基线、候选前后内容、未验收草稿、日志及应用/回滚事务；结束后的候选仍可查看、复验和应用。强制退出可能留下待清理材料；超时或残留运行状态不能确认进程停止时会保留并报告，详见 [任务收尾](skills/arkts-smell-refactor/references/cli.md#任务收尾与保留材料)。
+
+`deveco-plugin/` 包含 DevEco Studio 的 Java 插件，`opencode-plugin/` 包含 DevEco Code／OpenCode 的原生终端工作台。两者均通过 Node JSONL 桥接调用共享后端。以下命令用于源码开发及后端 CLI；TUI 的配置、`/arkts` 入口、候选 Diff、确认应用及回滚流程见 [TUI 使用说明](opencode-plugin/docs/usage-and-validation.md)。
 
 ## 1. 安装和启动
 
@@ -240,7 +246,34 @@ npm run cli -- run --task-dir "runs/prepared/feature-envy-0001-getTotalCash" --c
 
 自动替换的占位符：`{task_dir}`、`{task_file}`、`{risk_file}`、`{prompt_file}`、`{review_prompt_file}`、`{repair_prompt_file}`、`{project_root}`、`{workspace_root}`、`{target_file}`、`{backend_root}`、`{harmony_root}`。`project_root` 是数据集源仓库根；`harmony_root` 是最近可构建的 Harmony 工程。占位符只替换路径，不执行命令。
 
-## 8. 本地实验批跑脚本
+## 8. 发行包里的 100 条串行实验
+
+完整解压 Skill 的 ZIP。顶层的 `run_batch_100.ps1` 是测试入口，旁边是 `batch-100.json` 和带后端、依赖的 `arkts-smell-refactor/`。在测试机上需要 Node.js 20.19 或更高版本，以及能通过 Skill 环境预检的 DevEco 配置。可以直接使用解压包，也可以用 `-SkillDirectory` 指向已安装的同版本 Skill。
+
+在清单顶部把空白的 `workspaceRoot` 填成源码仓库的**共同父目录**。该目录应直接包含 `applications_settings`、`agc-template-market-harmonyos-demos`、`applications_photos`。JSON 内的 Windows 路径可用正斜杠，相对路径以清单所在目录为准。也可以在运行时用 `-Workspace` 覆盖。清单路径每次由 `-Dataset` 指定。
+
+```powershell
+# 在解压目录操作。只列清单时可以留空 workspaceRoot。
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+.\run_batch_100.ps1 -Dataset .\batch-100.json -ListOnly
+
+# 分段执行，序号从 1 开始，包含两端。上一条命令退出后再运行下一段。
+.\run_batch_100.ps1 -Dataset .\batch-100.json -StartOrdinal 1 -EndOrdinal 20
+.\run_batch_100.ps1 -Dataset .\batch-100.json -StartOrdinal 21 -EndOrdinal 40
+
+# 全量执行（47 条 local-test，53 条 instrument-test）
+.\run_batch_100.ps1 -Dataset .\batch-100.json
+```
+
+每条样例启动一个 `deveco run` 会话，沿用 Skill 的现场检测、目标匹配、原生子 Agent 编辑和独立验收流程。通过的候选临时应用到工程，校验应用内容及候选证据，再按事务回滚。脚本使用 SHA-256 核验源码、测试、配置和资源恢复到本条开始前的状态。用 `-Model`、`-Deveco` 和 `-TimeoutSeconds` 可配置外层会话。脚本记录清单 `commitHash`、实际 Git HEAD 和目标文件摘要，运行前请将各工程检出到清单提交。
+
+正式复评从原数据集生成并显式传入 `-Dataset` 清单。历史补跑中经过校准的定位、源码提交和测试兼容条件应随结果单列。内置检测器规则及范围过滤器来自官方 `homecheck-extrule` 的 `01b5195`，完整提交号随运行时清单打包。
+
+同一台机器同时只允许运行一个批测实例。脚本无法确认回滚时会停止并保留证据。上次被强制关闭时，先确认它启动的 Agent、构建和设备进程已结束，再从同一用户运行 `.\run_batch_100.ps1 -Recover`。恢复成功后，按日志中的序号重跑所需区间。每次运行打印结果目录，也可通过 `-OutputDirectory` 指定父目录。`summary.json` 记录本段逐条结果，单条目录保存执行回执、日志和还原核验结果。
+
+正常取得验收结论并核验还原后，即使单条未通过也会继续。预检缺依赖、命令中断、回执异常或回滚冲突会停止本段。退出码 0 表示本段全部通过、成功列举或成功恢复，3 表示本段有未通过或未完成项，2 表示启动错误或需要检查锁和恢复日志。汇总的 `completedRange` 和 `stopReason` 可区分跑完整段与提前停止。
+
+### 开发机上的四个专项实验脚本
 
 以下四个 Windows PowerShell 入口与快照恢复脚本随仓库分发，适合按异味或数据集序号复测。请先执行 `npm install` 和 `npm run build`。下例在每条结束时恢复原有源码和生产资源、移除该条新增的源码和生产资源。请使用批测专用样例目录，运行期间保持该目录无其他编辑。
 
@@ -277,6 +310,7 @@ npm run cli -- run --task-dir "runs/prepared/feature-envy-0001-getTotalCash" --c
 ```text
 src/
 ├─ cli.ts / automatic.ts           命令行、配置、粘贴输入和批量调度
+├─ skill.ts / client/              Skill 分步命令及与 TUI 共用的桥接、Diff、应用和回滚
 ├─ models.ts / dataset.ts          任务类型和数据集解析
 ├─ risk.ts / analysis/             通用风险与六类专项分析（含 literals、long_method、detector_rules）
 ├─ prompts.ts / linter_profile.ts  提示词和项目规则摘要（含 ruleSet 继承与生成检查）

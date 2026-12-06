@@ -14,6 +14,11 @@ async function scan(projectFile, ruleFile, summaryFile) {
   const output = path.dirname(path.resolve(summaryFile));
   const summary = { runner: 'direct-homecheck', scanner: '@arkts-refactor/homecheck-runtime', version: require('./package.json').version, success: false, requestedRules: [], loadedRules: [], repositories: [] };
   try {
+    const { SdkUtils } = require('arkanalyzer/lib/core/common/SdkUtils.js');
+    const analyzerRoot = path.dirname(path.dirname(require.resolve('arkanalyzer')));
+    const parserLib = path.join(path.dirname(require.resolve('ohos-typescript/package.json')), 'lib');
+    const libraryRelativePath = path.relative(analyzerRoot, parserLib);
+    SdkUtils.BUILT_IN_PATHS = [...new Set([libraryRelativePath, ...SdkUtils.BUILT_IN_PATHS])];
     const input = read(projectFile), ruleConfig = read(ruleFile);
     root = fs.realpathSync(input.projectPath);
     rules = [...new Set((ruleConfig.extRuleSet || []).flatMap(set => Object.keys(set.extRules || {})))];
