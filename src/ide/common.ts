@@ -402,6 +402,7 @@ export function configurationDigest(ctx: BridgeContext): string {
         rulePackage: isFile(pkg) ? hash(pkg) : null,
         tools,
         sdkMetadata: metadata,
+        ...(process.env.ARKTS_EMULATOR_UNSIGNED === "1" ? { deviceSigningMode: "unsigned-emulator" } : {}),
       }),
     )
     .digest("hex");

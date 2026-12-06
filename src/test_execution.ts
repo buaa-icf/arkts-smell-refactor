@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Json } from "./models.js";
 import {
   isFile,
@@ -11,6 +12,7 @@ import {
   writeJson,
 } from "./utils.js";
 import { runCommand } from "./process.js";
+import { confirmedEmulator } from "./emulator_unsigned.js";
 import {
   monitorTestJob,
   saveTestResults,
@@ -19,6 +21,24 @@ import {
 } from "./test_progress.js";
 export const TEST_TOOL_BLOCKERS =
   "\\[Fail\\]\\s*ExecuteCommand\\s+need\\s+connect-key\\b|Connect server failed|\\[Empty\\]|no (?:available |connected )?devices?\\b|device not found|device[^\\r\\n]*(?:offline|not connected)|\\bFailed[^\\r\\n]*@SignHap\\b|Invalid storeFile value|(?:hap/hsp|hap|hsp) package is signed";
+
+async function acquireBatchDevice(file: string, taskDir: string): Promise<() => void> {
+  if (!path.isAbsolute(file)) throw new Error("设备锁路径必须是绝对路径");
+  const started = Date.now();
+  for (;;) {
+    let fd;
+    try { fd = fs.openSync(file, "wx", 0o600); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (Date.now() - started >= 600_000) throw new Error("等待设备超时，请检查设备锁持有者");
+      await delay(500);
+      continue;
+    }
+    try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, taskDir, acquiredAt: new Date().toISOString() })); }
+    finally { fs.closeSync(fd); }
+    return () => fs.unlinkSync(file);
+  }
+}
 export function testToolBlocker(output: string): Json | null {
   if (/\[Fail\]\s*ExecuteCommand\s+need\s+connect-key\b/i.test(output))
     return {
@@ -179,6 +199,7 @@ export async function runTestPlan(
   launcher: string[],
   env = process.env,
   redactOutput: (text: string) => string = (text) => text,
+  instrumentEnv?: NodeJS.ProcessEnv,
 ): Promise<number> {
   if (!plan.jobs?.length) {
     writeTestState(path.join(taskDir, "test-results.json"), {
@@ -250,6 +271,31 @@ export async function runTestPlan(
     };
     results.jobs.push(current);
     results.pendingJobs = plan.jobs.slice(i + 1);
+    const jobEnv = job.kind === "instrument" ? (instrumentEnv ?? env) : env;
+    const lock = job.kind === "instrument" ? jobEnv.ARKTS_BATCH_DEVICE_LOCK : undefined;
+    const queuedAt = Date.now();
+    let release: (() => void) | undefined;
+    try {
+      if (lock) {
+        current.status = "WAITING_FOR_DEVICE";
+        save();
+        release = await acquireBatchDevice(lock, taskDir);
+        current.deviceWaitMs = Date.now() - queuedAt;
+      }
+      if (job.kind === "instrument" && jobEnv.ARKTS_UNSIGNED_HDC &&
+          !await confirmedEmulator(jobEnv.ARKTS_UNSIGNED_HDC, workspace, env))
+        throw new Error("无签名测试启动前无法确认唯一模拟器");
+    } catch (error) {
+      release?.();
+      Object.assign(current, { status: "BLOCKED", reason: String(error), deviceWaitMs: Date.now() - queuedAt });
+      results.status = "BLOCKED";
+      results.classification = "TEST_DEVICE_UNAVAILABLE";
+      save();
+      return 3;
+    }
+    current.status = "RUNNING";
+    current.executionStartedAt = new Date().toISOString();
+    save();
     const monitor = monitorTestJob(
       current, evidenceDir, artifacts, timeouts, redactOutput, save,
     );
@@ -257,13 +303,14 @@ export async function runTestPlan(
     try {
       run = await runCommand(command, {
         cwd: workspace,
-        env,
+        env: jobEnv,
         signal: monitor.signal,
         onStdoutLine: monitor.onLine,
         onStderrLine: monitor.onLine,
       });
     } finally {
       monitor.stop();
+      release?.();
     }
     let evidence = resultEvidence(
       path.join(artifacts, "test_result.txt"),

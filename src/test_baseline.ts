@@ -19,10 +19,12 @@ function caseErrorLocation(details: string): string {
 export async function singleTestDevice(
   hdc: string | undefined,
   cwd: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<string | null> {
   if (!hdc || !isFile(hdc)) return null;
   const list = await runCommand([hdc, "list", "targets"], {
     cwd,
+    env,
     timeoutSeconds: 10,
   });
   const target = list.output.trim();

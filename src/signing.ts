@@ -5,6 +5,7 @@ import { X509Certificate } from "node:crypto";
 import type { Json } from "./models.js";
 import { runCommand, which } from "./process.js";
 import { resolveHdc } from "./device_tools.js";
+import { confirmedEmulator } from "./emulator_unsigned.js";
 import { isFile, readJson5, walk, within, writeJson } from "./utils.js";
 
 // Profile content is CMS SignedData. This bounded DER reader extracts only its
@@ -161,6 +162,7 @@ export interface SigningOptions {
   workspaceRoot?: string;
   materialRoots?: string[];
   hdc?: string;
+  emulatorUnsigned?: boolean;
   env?: NodeJS.ProcessEnv;
 }
 export interface SigningPreparation {
@@ -169,6 +171,7 @@ export interface SigningPreparation {
   redact: (text: string) => string;
 }
 const signingActions: Record<string, string> = {
+  UNSIGNED_EMULATOR_NOT_CONFIRMED: "无签名设备测试需要恰好一个可识别的 HarmonyOS 模拟器。请断开其他设备并检查本次 SDK 的 hdc。",
   HDC_UNAVAILABLE: "未找到可用 hdc；请检查本次 DevEco Studio/SDK 工具路径或 PATH。已有签名无需因此重新生成。",
   HDC_LIST_FAILED: "hdc list targets 执行失败；请检查 HDC 工具、服务和设备连接。",
   HDC_LIST_TIMEOUT: "读取设备列表超时；请检查 HDC 服务和设备连接后重试。",
@@ -236,6 +239,13 @@ export async function prepareSigning(
     const detail = reasonCode === "SIGNING_CANDIDATES_REJECTED" ? `（${reasons.join("、")}）` : "";
     return finish(false, "BLOCKED", `${reasonCode}${detail}；${action}`);
   };
+  const unsigned = required && options.emulatorUnsigned === true;
+  if (unsigned) {
+    const hdc = resolveHdc({ hdc: options.hdc, env: options.env });
+    if (!hdc || !await confirmedEmulator(hdc, source, options.env))
+      return blocked("UNSIGNED_EMULATOR_NOT_CONFIRMED");
+    report.deviceCheck = { status: "EMULATOR_CONFIRMED" };
+  }
   const profileFile = path.join(source, "build-profile.json5");
   let config: Json;
   try {
@@ -254,7 +264,7 @@ export async function prepareSigning(
     if (typeof entry.material?.storePassword === "string")
       secrets.add(entry.material.storePassword);
   }
-  if (!required) {
+  if (!required || unsigned) {
     // Compilation/local tests do not prove installation; never block them on credentials.
     for (const product of products ?? [])
       if (product.signingConfig) {
@@ -269,8 +279,9 @@ export async function prepareSigning(
       writeJson(path.join(workspace, "build-profile.json5"), config);
     return finish(
       true,
-      "NOT_REQUIRED",
-      "编译/Local Test 不要求签名，仅在副本中禁用签名引用",
+      unsigned ? "UNSIGNED_EMULATOR" : "NOT_REQUIRED",
+      unsigned ? "已识别唯一模拟器，仅在验证副本禁用签名引用，安装和执行仍须实际验证"
+        : "编译/Local Test 不要求签名，仅在副本中禁用签名引用",
     );
   }
   const product =

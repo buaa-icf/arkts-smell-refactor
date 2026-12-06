@@ -24,6 +24,7 @@ import {
 } from "./utils.js";
 import { installCancellationHandlers, runCommand, which } from "./process.js";
 import { deviceToolEnvironment, resolveHdc } from "./device_tools.js";
+import { unsignedTestEnvironment } from "./emulator_unsigned.js";
 import {
   changedCurrentLines,
   freshCopy,
@@ -229,6 +230,7 @@ export async function devecoBuildGate(
       workspace,
       stage: "build" as const,
       required: raw.raw?.testKind === "instrument-test",
+      emulatorUnsigned: process.env.ARKTS_EMULATOR_UNSIGNED === "1",
       ...signingSource(taskDir, source, raw.workspace_root ?? raw.workspaceRoot),
     },
     signing = await prepareSigning(signingOptions);
@@ -275,7 +277,7 @@ export async function devecoBuildGate(
   if (run.error || run.timedOut || run.cancelled)
     return blocked(run.error ?? "官方 CLI 执行被中断或超时", evidence);
   if (
-    signingOptions.required &&
+    signingOptions.required && signing.report.status !== "UNSIGNED_EMULATOR" &&
     (signingToolFailure(output) ||
       (run.code === 0 && !/@SignHap\b/.test(output)))
   ) {
@@ -298,7 +300,7 @@ export async function devecoBuildGate(
     );
   const passed = run.code === 0 && completed;
   signing.report.verification =
-    passed && signingOptions.required
+    passed && signingOptions.required && signing.report.status !== "UNSIGNED_EMULATOR"
       ? "BUILD_SIGNING_COMPLETED_INSTALLATION_NOT_VERIFIED"
       : "NOT_REQUIRED_OR_NOT_CONFIRMED";
   saveSigningReport(signingOptions, signing.report);
@@ -434,7 +436,9 @@ export async function hvigorGate(
   const rawTask = isFile(path.join(taskDir, "task.json"))
     ? readJson(path.join(taskDir, "task.json"))
     : {};
-  const executionEnv = devecoEnvironment(hvigor);
+  const executionEnv = sharedToolchain
+    ? deviceToolEnvironment(sharedToolchain.hvigor, toolchainEnvironment(sharedToolchain))
+    : devecoEnvironment(hvigor);
   const signingOptions = {
     taskDir,
     workspace,
@@ -445,6 +449,7 @@ export async function hvigorGate(
     ...signingSource(taskDir, source, rawTask.workspace_root ?? rawTask.workspaceRoot),
     hdc: sharedToolchain?.hdc ?? resolveHdc({ hvigor, env: executionEnv }) ?? "",
     env: executionEnv,
+    emulatorUnsigned: process.env.ARKTS_EMULATOR_UNSIGNED === "1",
   };
   const signing = await prepareSigning(signingOptions);
   console.log(
@@ -480,12 +485,22 @@ export async function hvigorGate(
   }
   if (plan) {
     const launcher = sharedToolchain ? [sharedToolchain.node, sharedToolchain.hvigor] : hvigorLauncher(hvigor);
-    const env = sharedToolchain ? toolchainEnvironment(sharedToolchain) : devecoEnvironment(hvigor);
-    const device = signingOptions.required ? await singleTestDevice(signingOptions.hdc, workspace) : null;
+    const env = executionEnv;
+    let instrumentEnv: NodeJS.ProcessEnv | undefined;
+    const unsigned = signing.report.status === "UNSIGNED_EMULATOR";
+    if (unsigned) {
+      try { instrumentEnv = unsignedTestEnvironment(sharedToolchain?.hvigor ?? hvigor, signingOptions.hdc, env); }
+      catch (error) {
+        writeTestState(path.join(taskDir, "test-results.json"), { status: "BLOCKED",
+          classification: "UNSIGNED_EMULATOR_TOOLCHAIN_UNAVAILABLE", reason: String(error), jobs: [] });
+        return 3;
+      }
+    }
+    const device = signingOptions.required ? await singleTestDevice(signingOptions.hdc, workspace, env) : null;
     const testPlan = plan;
-    let code = await runTestPlan(taskDir, workspace, testPlan, launcher, env, signing.redact);
+    let code = await runTestPlan(taskDir, workspace, testPlan, launcher, env, signing.redact, instrumentEnv);
     if (code === 1) code = await compareFailedTestJob(taskDir, testPlan, async (directory, job) => {
-      if (job.kind === "instrument" && (!device || device !== await singleTestDevice(signingOptions.hdc, workspace)))
+      if (job.kind === "instrument" && (!device || device !== await singleTestDevice(signingOptions.hdc, workspace, env)))
         throw new Error("无法确认候选与基线使用同一台测试设备");
       // Copy the signed project configuration. Keep the baseline and its artifacts out of the candidate.
       const baselineWorkspace = validationWorkspace(directory, workspace);
@@ -495,7 +510,7 @@ export async function hvigorGate(
         if (sharedToolchain && officialCliEntry) {
           const files = [...restored.restored.map((r: Json) => r.file), ...restored.removedNewFiles];
           const scope = moduleBuildPlan(workspace, files);
-          const built = await runCommand([process.execPath, officialCliEntry, ...scope.args], { cwd: baselineWorkspace, env });
+          const built = await runCommand([process.execPath, officialCliEntry, ...scope.args], { cwd: baselineWorkspace, env: executionEnv });
           writeText(path.join(directory, "prepare.log"), signing.redact(built.output));
           if (built.code !== 0 || !/Build completed successfully/i.test(built.output))
             throw new Error("相同构建范围下原始基线准备失败，见 prepare.log");
@@ -504,8 +519,8 @@ export async function hvigorGate(
           writeText(path.join(directory, "prepare.log"), signing.redact(install.output));
           if (install.code !== 0) throw new Error("原始基线依赖准备失败，见 prepare.log");
         }
-        await runTestPlan(directory, baselineWorkspace, { ...testPlan, jobs: [job] }, launcher, env, signing.redact);
-        if (job.kind === "instrument" && device !== await singleTestDevice(signingOptions.hdc, workspace))
+        await runTestPlan(directory, baselineWorkspace, { ...testPlan, jobs: [job] }, launcher, env, signing.redact, instrumentEnv);
+        if (job.kind === "instrument" && device !== await singleTestDevice(signingOptions.hdc, workspace, env))
           throw new Error("测试设备已变化，无法比较本次基线");
       } finally {
         removeGenerated(baselineWorkspace, path.dirname(workspace));
@@ -526,7 +541,7 @@ export async function hvigorGate(
   );
   console.log(signing.redact(result.output));
   if (
-    signingOptions.required &&
+    signingOptions.required && signing.report.status !== "UNSIGNED_EMULATOR" &&
     (signingToolFailure(result.output) ||
       (result.code === 0 && !/@SignHap\b/.test(result.output)))
   ) {
@@ -539,7 +554,7 @@ export async function hvigorGate(
     return 3;
   }
   signing.report.verification =
-    signingOptions.required && result.code === 0
+    signingOptions.required && signing.report.status !== "UNSIGNED_EMULATOR" && result.code === 0
       ? "BUILD_SIGNING_COMPLETED_INSTALLATION_NOT_VERIFIED"
       : "NOT_REQUIRED_OR_NOT_CONFIRMED";
   saveSigningReport(signingOptions, signing.report);

@@ -362,13 +362,28 @@ function fakeHdc(root: string) {
       else if(mode==='list-timeout') setTimeout(()=>{},30000);
       else console.log(mode==='multiple'?'private-target-a\\nprivate-target-b':'private-target-a');
     } else {
-      if(mode==='udid-failed') { console.error('fixture-secret private-udid-output'); process.exit(5); }
+      if(args.slice(2).join(' ')==='shell param get const.product.name') console.log(mode==='emulator'?'emulator':'physical');
+      else if(mode==='udid-failed') { console.error('fixture-secret private-udid-output'); process.exit(5); }
       else if(mode==='malformed-udid') console.log('unavailable');
       else console.log((mode==='mismatch'||args[1]==='private-target-b'?'B':'A').repeat(64));
     }
   `);
   return { launcher, configure };
 }
+
+test("无签名设备测试只允许唯一模拟器，签名配置仅改验证副本", async t => {
+  const root = fixture(t), p = project(root), hdc = fakeHdc(root);
+  const source = path.join(p.source, "build-profile.json5");
+  const original = fs.readFileSync(source);
+  for (const mode of ["empty", "multiple", "authorized", "emulator"]) {
+    hdc.configure(mode);
+    const signing = await prepareSigning({ ...p, required: true, hdc: hdc.launcher, emulatorUnsigned: true });
+    assert.equal(signing.ready, mode === "emulator", mode);
+    assert.equal(signing.report.status, mode === "emulator" ? "UNSIGNED_EMULATOR" : "BLOCKED");
+    assert.deepEqual(fs.readFileSync(source), original);
+  }
+  assert.equal(readJson5(path.join(p.workspace, "build-profile.json5")).app.products[0].signingConfig, undefined);
+});
 
 async function debugFixture(t: TestContext) {
   const p = await signedFixture(t);

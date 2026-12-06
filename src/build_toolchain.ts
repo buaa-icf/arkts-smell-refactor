@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Json } from "./models.js";
+import { resolveHdc } from "./device_tools.js";
 import { isDir, isFile, readJson } from "./utils.js";
 
 export function captureEnvironment(directory: string): NodeJS.ProcessEnv {
@@ -53,18 +54,7 @@ export function capturedToolchain(directory: string, workspace: string): Json {
       : undefined);
   if (!node || !java || !isFile(r.hvigor) || !isDir(r.sdk))
     throw new Error("CLI 实际构建环境的 Node/Hvigor/Java/SDK 路径无效");
-  const hdc = [
-    path.join(
-      r.sdk,
-      "default/openharmony/toolchains",
-      process.platform === "win32" ? "hdc.exe" : "hdc",
-    ),
-    path.join(
-      r.sdk,
-      "openharmony/toolchains",
-      process.platform === "win32" ? "hdc.exe" : "hdc",
-    ),
-  ].find(isFile);
+  const hdc = resolveHdc({ hvigor: r.hvigor, env: r.env });
   return {
     node,
     hvigor: r.hvigor,
