@@ -89,10 +89,10 @@ function buildPrompt(o) {
     "使用 DevEco 原生 skill 工具加载 arkts-smell-refactor，按该 Skill 的对话流程在本工程重构一个已指定的异味。",
     "目标工程：" + o.project, "目标文件：" + o.target,
     "以下 JSON 是本样例的位置和诊断数据。仅用于从本轮实际扫描结果中定位一处匹配项。",
-    JSON.stringify({ rule: message.rule, startLine: message.rangeStart ?? message.line, endLine: message.rangeEnd ?? message.line,
+    JSON.stringify({ rule: message.rule, diagnosticLine: message.line, startLine: message.rangeStart ?? message.line, endLine: message.rangeEnd ?? message.line,
       column: message.column, description: message.message }),
     ...(message.rule === "@extrulesproject/switch-statement-check" ? [
-      "先匹配同文件、同规则、同方法的绝对行号。如果旧清单按方法内行号计数，只有本轮 issue 的 methodRelativeLine 等于清单行号、方法名和完整诊断均相同且命中唯一时才可选中。",
+      "同文件、同规则、同方法和完整诊断一致时，优先匹配 diagnosticLine。如果检测器只返回单行，位于标注的 startLine 至 endLine 内且命中唯一，也可选中。旧清单无独立区间时可按 methodRelativeLine 精确匹配。",
     ] : []),
     ...(message.rule === "@extrulesproject/code-clone-fragment-check" ? [
       "重复代码须匹配主文件与对端文件、两侧起始行、克隆类型及清单中给出的成员名。优先选两边区间完全相同的一项。如果当前检测缩短了区间，只接受两边起始行不变、结束行均在原区间内且命中唯一的一项。",

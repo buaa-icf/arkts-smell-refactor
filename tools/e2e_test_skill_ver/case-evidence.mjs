@@ -82,6 +82,12 @@ function findingScore(issue, selected, sourceSha256) {
   if ((symbol ? issue.symbol !== symbol : issue.message !== m.message) ||
       (envyTarget(m.message) && envyTarget(issue.message) !== envyTarget(m.message))) return 0;
   if (issue.startLine === start && issue.endLine === end) return 2;
+  if (m.rule === "@extrulesproject/switch-statement-check" && symbol && issue.message === m.message) {
+    if (issue.startLine === issue.endLine && issue.startLine === m.line) return 3;
+    if (end > start && issue.startLine === issue.endLine && issue.startLine >= start && issue.endLine <= end) return 1;
+    // Some older reports counted from the method declaration.
+    return start === end && issue.methodRelativeLine === start ? 1 : 0;
+  }
   // The official detector can report the declaration as a single location,
   // while the label also records the method's full inclusive range.
   const max = message => /\bMax:\s*(\d+)\s*\)/.exec(message)?.[1];
@@ -91,10 +97,7 @@ function findingScore(issue, selected, sourceSha256) {
       (issue.message === m.message || (!!max(m.message) && max(issue.message) === max(m.message)));
   if (samePointDiagnostic && symbol && m.line === start && end > start &&
       issue.startLine === start && issue.endLine === start) return 1;
-  // Older switch reports counted from the method declaration. Compare the live
-  // detector's enclosing method, diagnostic and relative line, never proximity.
-  return m.rule === "@extrulesproject/switch-statement-check" && symbol && issue.message === m.message &&
-    start === end && issue.methodRelativeLine === start ? 1 : 0;
+  return 0;
 }
 
 export function matchingFindings(issues, selected, sourceSha256) {
