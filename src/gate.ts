@@ -177,6 +177,18 @@ export function validationWorkspace(taskDir: string, source: string): string {
   return workspace;
 }
 
+async function releaseBatchBuildDaemon(taskDir: string, workspace: string, toolchain: Json): Promise<void> {
+  if (!process.env.ARKTS_BATCH_RECOVERY_TOKEN || toolchain.status !== "CONFIRMED") return;
+  const result = await runCommand([toolchain.node, toolchain.hvigor, "--stop-daemon"], {
+    cwd: workspace,
+    env: toolchainEnvironment(toolchain),
+    timeoutSeconds: 15,
+  });
+  writeJson(path.join(taskDir, "build-daemon-release.json"), {
+    workspace, exitCode: result.code, stopped: result.code === 0,
+  });
+}
+
 export async function devecoBuildGate(
   taskDir: string,
   source: string,
@@ -251,6 +263,7 @@ export async function devecoBuildGate(
   } catch (e) {
     toolchain = { status: "UNAVAILABLE", reason: String(e) };
   }
+  await releaseBatchBuildDaemon(taskDir, workspace, toolchain);
   writeText(
     path.join(taskDir, "devecocli-build.log"),
     signing.redact(run.output),
@@ -330,6 +343,12 @@ export async function devecoBuildGate(
         "BUILD_BASELINE: 当前构建失败，正在用相同模块参数验证重构前基线",
       );
       const before = await runCommand(command, { cwd: baselineWorkspace, env: buildEnv });
+      if (process.env.ARKTS_BATCH_RECOVERY_TOKEN) {
+        let baselineToolchain: Json;
+        try { baselineToolchain = { ...capturedToolchain(captureDir, baselineWorkspace), status: "CONFIRMED" }; }
+        catch { baselineToolchain = { status: "UNAVAILABLE" }; }
+        await releaseBatchBuildDaemon(metadata, baselineWorkspace, baselineToolchain);
+      }
       const baselineLog = path.join(taskDir, `build-baseline-${runId}.log`);
       writeText(baselineLog, baselineSigning.redact(before.output));
       writeText(
