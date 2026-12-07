@@ -13,13 +13,17 @@ function verifiedCoverageSource(file: string): string {
   return code;
 }
 
-export async function confirmedEmulator(hdc: string, cwd: string, env?: NodeJS.ProcessEnv): Promise<boolean> {
+export async function identifyEmulator(hdc: string, cwd: string, env?: NodeJS.ProcessEnv): Promise<string | undefined> {
   const options = { cwd, env, timeoutSeconds: 15 };
   const targets = await runCommand([hdc, "list", "targets"], options);
   const target = targets.code === 0 ? targets.output.trim() : "";
-  if (!/^[\w.:-]+$/.test(target) || /^empty$/i.test(target)) return false;
+  if (!/^[\w.:-]+$/.test(target) || /^empty$/i.test(target)) return;
   const product = await runCommand([hdc, "-t", target, "shell", "param", "get", "const.product.name"], options);
-  return product.code === 0 && product.output.trim() === "emulator";
+  if (product.code === 0 && product.output.trim() === "emulator") return target;
+}
+
+export async function confirmedEmulator(hdc: string, cwd: string, env?: NodeJS.ProcessEnv): Promise<boolean> {
+  return !!await identifyEmulator(hdc, cwd, env);
 }
 
 export function unsignedTestEnvironment(hvigor: string, hdc: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

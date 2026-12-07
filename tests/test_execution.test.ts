@@ -474,3 +474,79 @@ test("Local Test 要求新报告，证据存入本轮独立目录", async (t) =>
   );
   assert.equal(results.status, "PASS");
 });
+
+for (const mode of ["orphan", "reported", "repeated", "restart-error", "active", "assertion"] as const) {
+  test(`UiTest 只在确认孤儿进程后恢复并重试（${mode}）`, async t => {
+    const root = fixture(t), p = makeProject(root);
+    suite(p.source, "instrument");
+    const lock = path.join(root, "device.lock");
+    const recoveryMarker = path.join(root, "restarted");
+    const hdcScript = path.join(root, "hdc.cjs");
+    const hdc = path.join(root, process.platform === "win32" ? "hdc.cmd" : "hdc");
+    writeText(hdc, process.platform === "win32" ? `@"${process.execPath}" "${hdcScript}" %*`
+      : `#!/bin/sh\nexec '${process.execPath}' '${hdcScript}' "$@"`);
+    if (process.platform !== "win32") fs.chmodSync(hdc, 0o755);
+    const processTable = [
+      "PID PPID ARGS", "1 0 init", "20085 1 /system/bin/uitest start-daemon com.fixture.app@20013@20020061@1",
+      ...(mode === "active" ? ["20013 729 com.fixture.app"] : []),
+    ].join("\n");
+    writeText(hdcScript, `
+      const args = process.argv.slice(2);
+      if (args.join(' ') === 'list targets') console.log('127.0.0.1:5555');
+      else if (args.slice(-2).join(' ') === 'get const.product.name') console.log('emulator');
+      else if (args.includes('ps -A -o PID,PPID,ARGS')) console.log(${JSON.stringify(processTable)});
+      else process.exit(4);
+    `);
+    const artifacts = path.join(p.source, "feature/.test/default/intermediates/ohosTest/coverage_data");
+    const script = path.join(root, "hvigor.cjs");
+    const assertion = "class=PageTest\ntest=case1\nexpected 2 but got 1\nresult=Failure\nTests run: 1, Failure: 1, Error: 0, Pass: 0\n";
+    const reported = "class=PageTest\ntest=case1\nCan not connect to AAMS, RET_ERR_CONNECTION_EXIST\nresult=Error\nTests run: 1, Failure: 0, Error: 1, Pass: 0\n";
+    writeText(script, `
+      const fs = require('node:fs');
+      const dir = ${JSON.stringify(artifacts)};
+      fs.mkdirSync(dir, { recursive: true });
+      const recovered = fs.existsSync(${JSON.stringify(recoveryMarker)});
+      if (recovered && !fs.existsSync(${JSON.stringify(lock)})) process.exit(99);
+      const passed = recovered && ${mode !== "repeated"};
+      const report = passed ? ${JSON.stringify(success())} : ${JSON.stringify(mode === "assertion" ? assertion : mode === "reported" ? reported : "")};
+      if (report) fs.writeFileSync(dir + '/test_result.txt', report);
+      fs.writeFileSync(dir + '/coverage.log', report
+        ? 'OHOS_REPORT_RESULT: done\\nTestFinished-ResultCode: 0'
+        : 'TestFinished-ResultCode: -1\\nTestFinished-ResultMsg: App died');
+    `);
+    let calls = 0;
+    const code = await runTestPlan(p.taskDir, p.source, buildTestPlan(p.taskDir, p.source),
+      [process.execPath, script], process.env, undefined,
+      { ...process.env, ARKTS_UNSIGNED_HDC: hdc, ARKTS_BATCH_DEVICE_LOCK: lock },
+      async () => {
+        assert.equal(fs.existsSync(lock), true);
+        calls++;
+        if (mode === "restart-error") throw new Error("fixture restart failure");
+        writeText(recoveryMarker, "restarted");
+      });
+    assert.equal(fs.existsSync(lock), false);
+    if (mode === "restart-error") {
+      assert.equal(calls, 1);
+      assert.equal(code, 3);
+      const receipt = readJson(path.join(p.taskDir, "test-results.json")).jobs[0];
+      const first = readJson(receipt.deviceRecovery.firstAttempt);
+      assert.equal(receipt.classification, "TEST_UITEST_RECOVERY_FAILED");
+      assert.equal(first.reason, "missing fresh test_result.txt");
+      return;
+    }
+    if (mode === "orphan" || mode === "reported" || mode === "repeated") {
+      assert.equal(calls, 1);
+      assert.equal(code, mode === "repeated" ? 3 : 0);
+      const receipt = readJson(path.join(p.taskDir, "test-results.json")).jobs[0];
+      const first = readJson(receipt.deviceRecovery.firstAttempt);
+      assert.equal(first.status, "BLOCKED");
+      if (mode === "reported") assert.equal(first.classification, "TEST_UITEST_CONNECTION_BUSY");
+      else assert.match(fs.readFileSync(first.artifacts["coverage.log"], "utf8"), /App died/);
+      assert.equal(receipt.status, mode === "repeated" ? "BLOCKED" : "PASS");
+      assert.notEqual(first.progressFile, receipt.progressFile);
+    } else {
+      assert.equal(calls, 0);
+      assert.equal(code, mode === "active" ? 3 : 1);
+    }
+  });
+}

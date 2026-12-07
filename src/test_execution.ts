@@ -12,7 +12,8 @@ import {
   writeJson,
 } from "./utils.js";
 import { runCommand } from "./process.js";
-import { confirmedEmulator } from "./emulator_unsigned.js";
+import { identifyEmulator } from "./emulator_unsigned.js";
+import { orphanedUiTest, restartLocalEmulator, uiTestConnectionError, type TestEmulator } from "./uitest_recovery.js";
 import {
   monitorTestJob,
   saveTestResults,
@@ -238,6 +239,7 @@ export async function runTestPlan(
   env = process.env,
   redactOutput: (text: string) => string = (text) => text,
   instrumentEnv?: NodeJS.ProcessEnv,
+  restartEmulator = restartLocalEmulator,
 ): Promise<number> {
   if (!plan.jobs?.length) {
     writeTestState(path.join(taskDir, "test-results.json"), {
@@ -278,8 +280,6 @@ export async function runTestPlan(
       );
     if (!within(artifacts, workspace))
       throw new Error("Test artifacts escape validation workspace");
-    for (const name of ["test_result.txt", "coverage.log", "js_coverage.json"])
-      fs.rmSync(path.join(artifacts, name), { force: true });
     const selector =
         job.module + (job.kind === "instrument" ? "@ohosTest" : ""),
       command = [
@@ -297,22 +297,23 @@ export async function runTestPlan(
     console.log(
       `TEST_SELECTION kind=${job.kind} module=${selector} scope=${job.scope ?? "*"} reason=${job.reason}`,
     );
-    const started = now();
-    const current: Json = {
+    const jobReceipt = (directory: string): Json => ({
       ...job,
       selectionReason: job.reason,
       status: "RUNNING",
       startedAt: new Date().toISOString(),
       command,
-      log: path.join(evidenceDir, "hvigor.log"),
-      progressFile: path.join(evidenceDir, "progress.json"),
-    };
+      log: path.join(directory, "hvigor.log"),
+      progressFile: path.join(directory, "progress.json"),
+    });
+    let current = jobReceipt(evidenceDir);
     results.jobs.push(current);
     results.pendingJobs = plan.jobs.slice(i + 1);
     const jobEnv = job.kind === "instrument" ? (instrumentEnv ?? env) : env;
     const lock = job.kind === "instrument" ? jobEnv.ARKTS_BATCH_DEVICE_LOCK : undefined;
     const queuedAt = Date.now();
     let release: (() => void) | undefined;
+    let emulator: TestEmulator | undefined;
     try {
       if (lock) {
         current.status = "WAITING_FOR_DEVICE";
@@ -320,9 +321,12 @@ export async function runTestPlan(
         release = await acquireBatchDevice(lock, taskDir);
         current.deviceWaitMs = Date.now() - queuedAt;
       }
-      if (job.kind === "instrument" && jobEnv.ARKTS_UNSIGNED_HDC &&
-          !await confirmedEmulator(jobEnv.ARKTS_UNSIGNED_HDC, workspace, env))
-        throw new Error("无签名测试启动前无法确认唯一模拟器");
+      if (job.kind === "instrument" && jobEnv.ARKTS_UNSIGNED_HDC) {
+        const hdc = jobEnv.ARKTS_UNSIGNED_HDC;
+        const target = await identifyEmulator(hdc, workspace, env);
+        if (!target) throw new Error("无签名测试启动前无法确认唯一模拟器");
+        if (lock) emulator = { hdc, target, cwd: workspace, env };
+      }
     } catch (error) {
       release?.();
       Object.assign(current, { status: "BLOCKED", reason: String(error), deviceWaitMs: Date.now() - queuedAt });
@@ -331,112 +335,163 @@ export async function runTestPlan(
       save();
       return 3;
     }
-    current.status = "RUNNING";
-    current.executionStartedAt = new Date().toISOString();
-    save();
-    const monitor = monitorTestJob(
-      current, evidenceDir, artifacts, timeouts, redactOutput, save,
-    );
-    let run;
-    try {
-      run = await runCommand(command, {
-        cwd: workspace,
-        env: jobEnv,
-        signal: monitor.signal,
-        onStdoutLine: monitor.onLine,
-        onStderrLine: monitor.onLine,
-      });
-    } finally {
-      monitor.stop();
-      release?.();
-    }
-    let evidence = resultEvidence(
-      path.join(artifacts, "test_result.txt"),
-      job.expectedSuites,
-    );
-    if (monitor.signal.aborted)
-      evidence = {
-        ...evidence,
-        status: "BLOCKED",
-        classification: current.classification,
-        reason: current.reason,
-      };
-    else if (run.error)
-      evidence = {
-        status: "BLOCKED",
-        reason: "cannot launch Hvigor: " + run.error,
-      };
-    else if (run.code !== 0) {
-      // Fresh assertion failures take precedence over error-like text printed by a test.
-      const blocker = evidence.failedCases?.length
-        ? null
-        : testToolBlocker(run.output);
-      const diagnostics = [...run.output.replace(/\x1b\[[\d;]*m/g, "").replaceAll("\\", "/")
-        .matchAll(/Error Message:\s*([^\r\n]+?)\s+At File:\s*([^\r\n]+?\.(?:ets|ts)):(\d+):(\d+)/gi)]
-        .map(([, message, file, line, column]) => ({
-          message, file: path.isAbsolute(file) ? path.relative(workspace, file).replaceAll("\\", "/") : file,
-          line: Number(line), column: Number(column),
-        }));
-      const testCompileFailure = !blocker && !evidence.failedCases?.length && diagnostics.length > 0 &&
-        diagnostics.every((d) => /(?:^|\/)src\/(?:test|ohosTest)\//i.test(d.file));
-      evidence = {
-        ...evidence,
-        status:
-          blocker || evidence.classification === "TEST_HOST_UNAVAILABLE"
-            ? "BLOCKED"
-            : "FAIL",
-        ...(blocker ?? {}),
-        ...(testCompileFailure ? { classification: "TEST_SOURCE_COMPILE_FAILURE", diagnostics } : {}),
-        reason: `Hvigor exited with code ${run.code}; ${blocker?.reason ?? (testCompileFailure ? diagnostics[0].message : evidence.reason)}`,
-      };
-    }
-    if (job.kind === "instrument" && evidence.status === "BLOCKED" &&
-        !monitor.signal.aborted && !run.error && run.code === 0) {
-      const crash = applicationCrashEvidence(artifacts);
-      if (crash) evidence = { ...evidence, ...crash };
-    }
-    if (job.kind === "instrument" && evidence.status === "PASS") {
-      const log = path.join(artifacts, "coverage.log"),
-        text = isFile(log) ? readText(log) : "";
-      if (
-        !text.includes("OHOS_REPORT_RESULT:") ||
-        !text.includes("TestFinished-ResultCode: 0")
-      )
+    async function execute(current: Json, directory: string) {
+      const started = now();
+      for (const name of ["test_result.txt", "coverage.log", "js_coverage.json"])
+        fs.rmSync(path.join(artifacts, name), { force: true });
+      current.status = "RUNNING";
+      current.executionStartedAt = new Date().toISOString();
+      save();
+      const monitor = monitorTestJob(
+        current, directory, artifacts, timeouts, redactOutput, save,
+      );
+      let run;
+      try {
+        run = await runCommand(command, {
+          cwd: workspace,
+          env: jobEnv,
+          signal: monitor.signal,
+          onStdoutLine: monitor.onLine,
+          onStderrLine: monitor.onLine,
+        });
+      } finally {
+        monitor.stop();
+      }
+      let evidence = resultEvidence(
+        path.join(artifacts, "test_result.txt"),
+        job.expectedSuites,
+      );
+      if (monitor.signal.aborted)
         evidence = {
           ...evidence,
           status: "BLOCKED",
-          reason: "missing fresh device execution completion evidence",
+          classification: current.classification,
+          reason: current.reason,
         };
+      else if (run.error)
+        evidence = {
+          status: "BLOCKED",
+          reason: "cannot launch Hvigor: " + run.error,
+        };
+      else if (run.code !== 0) {
+        // Fresh assertion failures take precedence over error-like text printed by a test.
+        const blocker = evidence.failedCases?.length
+          ? null
+          : testToolBlocker(run.output);
+        const diagnostics = [...run.output.replace(/\x1b\[[\d;]*m/g, "").replaceAll("\\", "/")
+          .matchAll(/Error Message:\s*([^\r\n]+?)\s+At File:\s*([^\r\n]+?\.(?:ets|ts)):(\d+):(\d+)/gi)]
+          .map(([, message, file, line, column]) => ({
+            message, file: path.isAbsolute(file) ? path.relative(workspace, file).replaceAll("\\", "/") : file,
+            line: Number(line), column: Number(column),
+          }));
+        const testCompileFailure = !blocker && !evidence.failedCases?.length && diagnostics.length > 0 &&
+          diagnostics.every((d) => /(?:^|\/)src\/(?:test|ohosTest)\//i.test(d.file));
+        evidence = {
+          ...evidence,
+          status:
+            blocker || evidence.classification === "TEST_HOST_UNAVAILABLE"
+              ? "BLOCKED"
+              : "FAIL",
+          ...(blocker ?? {}),
+          ...(testCompileFailure ? { classification: "TEST_SOURCE_COMPILE_FAILURE", diagnostics } : {}),
+          reason: `Hvigor exited with code ${run.code}; ${blocker?.reason ?? (testCompileFailure ? diagnostics[0].message : evidence.reason)}`,
+        };
+      }
+      if (job.kind === "instrument" && evidence.status === "BLOCKED" &&
+          !monitor.signal.aborted && !run.error && run.code === 0) {
+        const crash = applicationCrashEvidence(artifacts);
+        if (crash) evidence = { ...evidence, ...crash };
+      }
+      if (job.kind === "instrument" && evidence.status === "PASS") {
+        const log = path.join(artifacts, "coverage.log"),
+          text = isFile(log) ? readText(log) : "";
+        if (
+          !text.includes("OHOS_REPORT_RESULT:") ||
+          !text.includes("TestFinished-ResultCode: 0")
+        )
+          evidence = {
+            ...evidence,
+            status: "BLOCKED",
+            reason: "missing fresh device execution completion evidence",
+          };
+      }
+      const coverage = path.join(artifacts, "coverage.log");
+      const canRecover = !!emulator && !monitor.signal.aborted && !run.error && evidence.status !== "PASS";
+      const deviceLog = canRecover && isFile(coverage) ? readText(coverage) : "";
+      const failures: HypiumCase[] = evidence.failedCases ?? [];
+      const connectionError = canRecover &&
+        (failures.length ? failures.every(item => uiTestConnectionError.test(item.details))
+          : uiTestConnectionError.test(deviceLog));
+      const appDied = /TestFinished-ResultCode:\s*-1\b/.test(deviceLog) &&
+        /TestFinished-ResultMsg:\s*App died\b/.test(deviceLog);
+      if (connectionError) evidence = {
+        ...evidence, status: "BLOCKED", classification: "TEST_UITEST_CONNECTION_BUSY",
+        reason: "模拟器 UiTest 无法建立 AAMS 连接",
+      };
+      evidence = JSON.parse(
+        JSON.stringify(evidence, (_key, value) =>
+          typeof value === "string" ? redactOutput(value) : value,
+        ),
+      );
+      if (evidence.status !== "PASS")
+        for (const saved of Object.values(current.artifacts) as string[])
+          console.log(readText(saved).slice(-12000));
+      Object.assign(current, {
+        ...evidence,
+        exitCode: run.code,
+        durationSeconds: round(now() - started),
+        endedAt: new Date().toISOString(),
+      });
+      writeTestState(current.progressFile, current);
+      return connectionError || appDied;
     }
-    evidence = JSON.parse(
-      JSON.stringify(evidence, (_key, value) =>
-        typeof value === "string" ? redactOutput(value) : value,
-      ),
-    );
-    if (evidence.status !== "PASS")
-      for (const saved of Object.values(current.artifacts) as string[])
-        console.log(readText(saved).slice(-12000));
-    Object.assign(current, {
-      ...evidence,
-      exitCode: run.code,
-      durationSeconds: round(now() - started),
-      endedAt: new Date().toISOString(),
-    });
-    writeTestState(current.progressFile, current);
+
+    try {
+      if (await execute(current, evidenceDir) && emulator) {
+        const orphans = await orphanedUiTest(emulator);
+        if (orphans) {
+          const recovery: Json = {
+            status: "RECOVERING", orphanPids: orphans, firstAttempt: current.progressFile,
+            reason: "测试进程已退出，UiTest 守护进程仍占用模拟器",
+          };
+          current.deviceRecovery = recovery;
+          save();
+          console.log(`TEST_DEVICE_RECOVERY module=${selector} orphanPids=${orphans.join(",")} status=RESTARTING`);
+          try {
+            await restartEmulator(emulator);
+            recovery.status = "RESTARTED";
+          } catch (err) {
+            recovery.status = "FAILED";
+            recovery.error = redactOutput(err instanceof Error ? err.message : String(err));
+            Object.assign(current, {
+              status: "BLOCKED", classification: "TEST_UITEST_RECOVERY_FAILED", reason: recovery.error,
+            });
+          }
+          if (recovery.status === "RESTARTED") {
+            const retryDirectory = evidenceDir + "-retry";
+            current = { ...jobReceipt(retryDirectory), deviceWaitMs: current.deviceWaitMs, deviceRecovery: recovery };
+            results.jobs[i] = current;
+            await execute(current, retryDirectory);
+          }
+        }
+      }
+    } finally {
+      release?.();
+    }
     results.status =
-      evidence.status !== "PASS"
-        ? evidence.status
+      current.status !== "PASS"
+        ? current.status
         : i === plan.jobs.length - 1
           ? "PASS"
           : "RUNNING";
     save();
     console.log(
-      `TEST_RESULT kind=${job.kind} module=${selector} status=${evidence.status} ${evidence.reason}`,
+      `TEST_RESULT kind=${job.kind} module=${selector} status=${current.status} ${current.reason}`,
     );
-    if (evidence.status !== "PASS") {
-      if (evidence.status === "BLOCKED")
-        console.error("TEST_GATE_BLOCKED: " + evidence.reason);
-      return evidence.status === "BLOCKED" ? 3 : 1;
+    if (current.status !== "PASS") {
+      if (current.status === "BLOCKED")
+        console.error("TEST_GATE_BLOCKED: " + current.reason);
+      return current.status === "BLOCKED" ? 3 : 1;
     }
   }
   return 0;

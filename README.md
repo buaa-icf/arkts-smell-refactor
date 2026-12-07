@@ -264,6 +264,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 
 `-Jobs` 默认 1，配置后允许独立工程同时构建或运行 Skill。同一工程的样例串行使用它的事务和构建缓存，同一模拟器按排队顺序一次执行一项设备测试。默认开启无签名模拟器测试，要求 HDC 能识别唯一模拟器且 Hvigor 插件版本受无签名模式支持。要使用工程签名，传入 `-Signed`。`-StartOrdinal` 和 `-EndOrdinal` 选择含两端的区间，默认处理全部 100 条。清单提交和实际 Git HEAD 分别记录，源码以传入的工作区为准。
 
+免签批跑遇到 AAMS 连接占用或测试应用异常退出时，会检查唯一的本机测试模拟器。确认只剩原客户端已退出的 UiTest 守护进程后，持有设备锁重启模拟器，并重试该设备测试一次。Windows 使用原有启动参数重开占有 HDC 端口的 DevEco 模拟器进程。测试报告的 `deviceRecovery` 字段记录恢复结果及首次执行的回执，重试仍须提供实际通过的测试结果。
+
 对 `runtimeOS: "OpenHarmony"` 的工程，可传入 `-OpenHarmonySdk` 或在当前会话设置 `OHOS_BASE_SDK_HOME`，指向包含 API 版本目录的独立 OpenHarmony SDK 根位置。编译和重构前测试使用同一份工具链环境回执。
 
 Windows 上传入 `-ShowTrace` 会自动打开终端窗口，显示三步预检进度和本批 DevEco Code 会话的实时消息、Skill 和工具调用。显示按样本序号标记，可同时观察并发会话。终端为只读，关闭它后批跑会继续。
