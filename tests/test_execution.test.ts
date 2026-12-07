@@ -2,12 +2,31 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { buildTestPlan, freezeTestPlan, isSdkTemplateTest } from "../src/test_plan.js";
 import {
+  acquireBatchDevice,
   resultEvidence,
   runTestPlan,
   testToolBlocker,
 } from "../src/test_execution.js";
+
+test("单台设备先服务已等待的任务，再服务后来进入队列的任务", { timeout: 10_000 }, async (t) => {
+  const root = fixture(t), lock = path.join(root, "device.lock");
+  const original = await acquireBatchDevice(lock, root);
+  const order: string[] = [];
+  const first = acquireBatchDevice(lock, root).then(release => { order.push("first"); return release; });
+  await delay(10);
+  const second = acquireBatchDevice(lock, root).then(release => { order.push("second"); return release; });
+  original();
+  const releaseFirst = await first;
+  assert.deepEqual(order, ["first"]);
+  releaseFirst();
+  const releaseSecond = await second;
+  assert.deepEqual(order, ["first", "second"]);
+  releaseSecond();
+  assert.deepEqual(fs.readdirSync(lock + ".queue"), []);
+});
 
 test("HDC 需要 connect-key 时独立标记设备选择阻塞", () => {
   assert.equal(testToolBlocker("[Fail]ExecuteCommand need connect-key")?.classification,

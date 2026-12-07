@@ -22,21 +22,59 @@ import {
 export const TEST_TOOL_BLOCKERS =
   "\\[Fail\\]\\s*ExecuteCommand\\s+need\\s+connect-key\\b|Connect server failed|\\[Empty\\]|no (?:available |connected )?devices?\\b|device not found|device[^\\r\\n]*(?:offline|not connected)|\\bFailed[^\\r\\n]*@SignHap\\b|Invalid storeFile value|(?:hap/hsp|hap|hsp) package is signed";
 
-async function acquireBatchDevice(file: string, taskDir: string): Promise<() => void> {
+function deviceQueueOwnerAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+export async function acquireBatchDevice(file: string, taskDir: string): Promise<() => void> {
   if (!path.isAbsolute(file)) throw new Error("设备锁路径必须是绝对路径");
-  const started = Date.now();
-  for (;;) {
-    let fd;
-    try { fd = fs.openSync(file, "wx", 0o600); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (Date.now() - started >= 600_000) throw new Error("等待设备超时，请检查设备锁持有者");
+  const queue = file + ".queue";
+  fs.mkdirSync(queue, { recursive: true });
+  const ticket = fs.mkdtempSync(path.join(queue, `${Date.now()}-${process.pid}-`));
+  let progressAt = Date.now(), lastActivity = "", claimed = false;
+  try {
+    for (;;) {
+      const head = fs.readdirSync(queue).sort().find(name => {
+        const match = /^\d{13}-(\d+)-[\w]+$/.exec(name);
+        return match && deviceQueueOwnerAlive(Number(match[1]));
+      });
+      if (head === path.basename(ticket)) {
+        let fd: number | undefined;
+        try { fd = fs.openSync(file, "wx", 0o600); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+        if (fd !== undefined) {
+          claimed = true;
+          try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, taskDir, acquiredAt: new Date().toISOString() })); }
+          finally { fs.closeSync(fd); }
+          return () => fs.unlinkSync(file);
+        }
+      }
+      const holder = fs.statSync(file, { throwIfNoEntry: false });
+      const activity = `${head}:${holder?.mtimeMs}`;
+      if (activity !== lastActivity) {
+        progressAt = Date.now();
+        lastActivity = activity;
+      } else if (Date.now() - progressAt >= 600_000) {
+        throw new Error("设备队列十分钟没有进展，请检查设备锁持有者");
+      }
       await delay(500);
-      continue;
     }
-    try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, taskDir, acquiredAt: new Date().toISOString() })); }
-    finally { fs.closeSync(fd); }
-    return () => fs.unlinkSync(file);
+  } catch (error) {
+    if (claimed) fs.unlinkSync(file);
+    throw error;
+  } finally {
+    try { fs.rmdirSync(ticket); }
+    catch (error) {
+      if (claimed && fs.existsSync(file)) fs.unlinkSync(file);
+      throw error;
+    }
   }
 }
 export function testToolBlocker(output: string): Json | null {
