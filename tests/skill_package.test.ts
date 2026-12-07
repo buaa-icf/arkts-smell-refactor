@@ -107,6 +107,7 @@ test(
     assert.ok(manifest.files["scripts/batch-100-runner.mjs"]);
     assert.ok(manifest.files["scripts/e2e_test_skill_ver/deveco-host.mjs"]);
     assert.ok(manifest.files["scripts/e2e_test_skill_ver/case-evidence.mjs"]);
+    assert.ok(manifest.files["scripts/e2e_test_skill_ver/batch-preflight.mjs"]);
     assert.ok(!Object.hasOwn(manifest.files, "batch-100.json"));
     assert.ok(
       manifest.dependencies.some(

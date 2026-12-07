@@ -296,7 +296,8 @@ const [home,project,rules,summary]=process.argv.slice(2);
 const p=JSON.parse(fs.readFileSync(project,'utf8')),r=JSON.parse(fs.readFileSync(rules,'utf8'));
 const selected=Object.keys(r.extRuleSet[0].extRules), mode=${JSON.stringify(scenario)};
 fs.mkdirSync(path.dirname(summary),{recursive:true});
-fs.writeFileSync(summary,JSON.stringify({runner:'direct-homecheck',success:mode!=='failed-summary',requestedRules:selected,loadedRules:mode==='unloaded'?[]:selected}));
+const files=p.checkFiles.map(file=>path.resolve(p.projectPath,file));
+fs.writeFileSync(summary,JSON.stringify({runner:'direct-homecheck',success:mode!=='failed-summary',requestedRules:selected,loadedRules:mode==='unloaded'?[]:selected,scannedFiles:files,excludedFiles:[]}));
 fs.writeFileSync(path.join(path.dirname(summary),'issuesReport.json'),JSON.stringify(mode==='remaining'?[{filePath:p.checkFiles[0],messages:[{line:2,rule:selected[0],message:"Method 'update' is too long"}]}]:[]));
 fs.writeFileSync(path.join(path.dirname(summary),'HomeCheck.log'),
 (mode==='exception'?'[ERROR] [HomeCheck] checker failed\\n':'')+

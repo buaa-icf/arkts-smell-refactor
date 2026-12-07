@@ -44,6 +44,13 @@ async function scan(projectFile, ruleFile, summaryFile) {
     // Absolute ignore patterns must be scoped to the source root, not its parents.
     const scope = value => Array.isArray(value) ? value.map(p => typeof p === 'string' && p.startsWith('**/') ? path.join(root, p).replaceAll('\\', '/') : p) : value;
     const scoped = { ...ruleConfig, ignore: scope(ruleConfig.ignore), excluded: scope(ruleConfig.excluded), rules: {}, ruleSet: [], extRuleSet: [{ ruleSetName: 'extrulesproject', packagePath: path.join(__dirname, 'rules'), extRules: Object.fromEntries(rules.map(rule => [rule, 2])) }] };
+    const { FileUtils } = require('homecheck/lib/utils/common/FileUtils.js');
+    const { RuleConfig } = require('homecheck/lib/model/RuleConfig.js');
+    const eligible = await FileUtils.getFiltedFiles(files, new RuleConfig(scoped));
+    const eligibleSet = new Set(eligible);
+    summary.excludedFiles = files.filter(file => !eligibleSet.has(file));
+    if (!eligible.length || (summary.excludedFiles.length && input.allowFilteredFiles !== true))
+      throw Error('Selected file excluded by HomeCheck rules: ' + summary.excludedFiles.join(', '));
     write(configPath, projectConfig); write(rulesPath, scoped);
     process.env.EXTRULES_PERF = '0';
     process.env.HOMECHECK_FILE_CONCURRENCY = '1';
@@ -67,7 +74,7 @@ async function scan(projectFile, ruleFile, summaryFile) {
     if (!ok || loaded.length !== rules.length) throw Error('HomeCheck did not complete/load all selected rules');
     const log = fs.readFileSync(projectConfig.logPath, 'utf8');
     const count = [...log.matchAll(/\[CheckEntry\] File count: (\d+)/g)].at(-1);
-    if (!count || Number(count[1]) !== files.length || /\[ERROR\].*\[HomeCheck\]/.test(log) || !log.includes('[Main] Checking completed.')) throw Error('Incomplete scan, checker error or selected file count mismatch');
+    if (!count || Number(count[1]) !== eligible.length || /\[ERROR\].*\[HomeCheck\]/.test(log) || !log.includes('[Main] Checking completed.')) throw Error('Incomplete scan, checker error or selected file count mismatch');
     if (!fs.existsSync(report)) throw Error('Missing fresh issuesReport.json');
     const issues = read(report);
     if (!Array.isArray(issues)) throw Error('Malformed issues report');
@@ -77,7 +84,7 @@ async function scan(projectFile, ruleFile, summaryFile) {
     write(report, filtered.issues);
     write(path.join(output, 'outOfScopeFilterReport.json'), { stats: filtered.stats, removedIssues: filtered.removedIssues });
     summary.success = true;
-    summary.scannedFiles = files;
+    summary.scannedFiles = eligible;
   } catch (error) { failure = error; ok = false; summary.error = error.stack || String(error); }
   finally {
     summary.repositories = [{ path: root, runs: rules.map(ruleName => ({ ruleName, success: summary.success, exitCode: summary.success ? 0 : 1, issuesReportPath: report })) }];

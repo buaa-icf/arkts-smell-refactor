@@ -1,6 +1,6 @@
 {
   "name": "arkts-smell-refactor",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "private": true,
   "description": "Dataset-driven ArkTS refactoring and evidence-based validation",
   "type": "module",
@@ -25,7 +25,7 @@
     "pretest": "tsc -p tsconfig.test.json"
   },
   "dependencies": {
-    "@arkts-refactor/homecheck-runtime": "file:vendor/arkts-refactor-homecheck-runtime-1.0.0.tgz",
+    "@arkts-refactor/homecheck-runtime": "file:vendor/arkts-refactor-homecheck-runtime-1.1.0.tgz",
     "cross-spawn": "^7.0.6",
     "diff": "^8.0.2",
     "json5": "^2.2.3"

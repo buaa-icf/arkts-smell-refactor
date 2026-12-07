@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { batchRecoveryOwner } from "./batch_owner.js";
+import { runBatchPreflight } from "./batch_test_preflight.js";
 import { loadConfig, type PluginConfig } from "./client/config.js";
 import { runSkill, type SkillOptions } from "./skill.js";
 import {
@@ -182,6 +183,8 @@ export async function runPortableSkill(
         flags["--config"] ? resolve(directory, flags["--config"]) : undefined,
       ),
     };
+    if ((batchRecoveryOwner() || args[0] === "batch-preflight") && process.env.ARKTS_BATCH_DEVECO)
+      settings.deveco = process.env.ARKTS_BATCH_DEVECO;
     const config = await loadConfig(
       {
         ...settings,
@@ -206,6 +209,12 @@ export async function runPortableSkill(
             },
           ]
         : [];
+    if (args[0] === "batch-preflight") {
+      if (projectMissing.length) return blocked(projectMissing);
+      if (forwarded.length !== 5 || !flags["--spec"] || !flags["--stage"])
+        throw new Error("批测预检需要 --spec 与 --stage。");
+      return await runBatchPreflight(config, resolve(directory, flags["--spec"]), flags["--stage"]);
+    }
     if (args[0] === "doctor" || !offlineCommands.has(args[0])) {
       const result = await (io.inspect ?? inspectSkillEnvironment)(config);
       if (projectMissing.length || result.stop)

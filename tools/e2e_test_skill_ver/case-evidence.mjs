@@ -54,49 +54,110 @@ export function recoveryFacts(state, records) {
 
 function cloneQualifiers(message) {
   const type = /^Code Clone (Type-\d+)\b/i.exec(message)?.[1];
-  const members = String(message).split(/\s+is similar to\s+/i).map(side => />\s*([^:>]+):\d+-\d+/.exec(side)?.[1]?.trim());
-  return { type, members };
+  const sides = String(message).split(/\s+is similar to\s+/i).map(side => {
+    const range = /:(\d+)-(\d+)(?:\.|$)/.exec(side);
+    return {
+      member: />\s*([^:>]+):\d+-\d+/.exec(side)?.[1]?.trim(),
+      start: range && Number(range[1]), end: range && Number(range[2]),
+    };
+  });
+  return { type, sides };
+}
+
+const intersection = (start, end, otherStart, otherEnd) =>
+  Math.max(0, Math.min(end, otherEnd) - Math.max(start, otherStart) + 1);
+
+function cloneRangeScore(expected, observed, typeChanged) {
+  const size = intersection(expected.start, expected.end, observed.start, observed.end);
+  const expectedLength = expected.end - expected.start + 1;
+  const observedLength = observed.end - observed.start + 1;
+  const comparisonLength = typeChanged ? Math.max(expectedLength, observedLength) :
+    Math.min(expectedLength, observedLength);
+  if (!size || 2 * size < comparisonLength ||
+      (expected.member && observed.member && expected.member !== observed.member)) return 0;
+  if (expected.start === observed.start && expected.end === observed.end) return 3;
+  // A run can split one labeled pair into smaller windows. Rank by the
+  // portion of the labeled region covered, then by the window's containment.
+  return size / expectedLength + size / observedLength;
+}
+
+function cloneScore(issue, selected, sourceSha256) {
+  const { target, report, peers } = selected;
+  if (peers.length !== 1 || issue.relatedTargets?.length !== 1) return 0;
+  const message = report[0].messages[0], peer = peers[0], related = issue.relatedTargets[0];
+  const expected = cloneQualifiers(message.message), observed = cloneQualifiers(issue.message);
+  const typeChanged = expected.type && observed.type !== expected.type;
+  if (typeChanged && !(expected.type === "Type-2" && observed.type === "Type-3")) return 0;
+  const label = [
+    { start: message.rangeStart ?? message.line, end: message.rangeEnd ?? message.line, member: expected.sides[0]?.member },
+    { start: peer.start, end: peer.end, member: expected.sides[1]?.member },
+  ];
+  const current = [
+    { start: observed.sides[0]?.start ?? issue.startLine, end: observed.sides[0]?.end ?? issue.endLine,
+      member: observed.sides[0]?.member },
+    { start: related.startLine, end: related.endLine, member: observed.sides[1]?.member },
+  ];
+  const rank = (a, b) => {
+    const first = cloneRangeScore(label[0], current[a], typeChanged),
+      second = cloneRangeScore(label[1], current[b], typeChanged);
+    return first && second ? first + second + (typeChanged ? 0 : 6) : 0;
+  };
+  const direct = samePath(issue.absolutePath, target) && issue.sourceSha256 === sourceSha256 &&
+    samePath(related.filePath, peer.path) ? rank(0, 1) : 0;
+  const reverse = samePath(related.filePath, target) && related.sourceSha256 === sourceSha256 &&
+    samePath(issue.absolutePath, peer.path) ? rank(1, 0) : 0;
+  return Math.max(direct, reverse);
+}
+
+const envyTarget = message => /(?:feature-envious toward|highly coupled to|attribute operations on)\s+['"]([^'"]+)['"]/i.exec(message)?.[1];
+const caseKeys = message => new Set(Array.from(
+  String(message).matchAll(/(?:Case line counts:\s*|;\s*)(.*?)\s*\(\d+ lines?\)/gi), m => m[1]));
+const stableAnonymousName = symbol => String(symbol).replace(/%AM\d+\$/g, "%AM$");
+
+function adjacentLongMethod(issue, target, start, sameSymbol) {
+  if (issue.startLine !== start + 1 || !/^[A-Za-z_]\w*$/.test(issue.symbol) || !fs.existsSync(target))
+    return false;
+  const lines = fs.readFileSync(target, "utf8").split(/\r?\n/);
+  if (!sameSymbol && !/^\s*@Builder\b/.test(lines[start - 1] ?? "")) return false;
+  return new RegExp("^\\s*(?:(?:export|private|public|protected|static|async|function)\\s+)*" +
+    issue.symbol + "\\s*\\(").test(lines[start] ?? "");
 }
 
 function findingScore(issue, selected, sourceSha256) {
   const { target, report, peers } = selected, m = report[0].messages[0];
-  if (!issue.supported || !uuid.test(issue.issueId) || !samePath(issue.absolutePath, target) ||
-      issue.sourceSha256 !== sourceSha256 || issue.rule !== m.rule) return 0;
+  if (!issue.supported || !uuid.test(issue.issueId) || issue.rule !== m.rule) return 0;
+  if (peers.length) return cloneScore(issue, selected, sourceSha256);
+  if (!samePath(issue.absolutePath, target) || issue.sourceSha256 !== sourceSha256) return 0;
   const start = m.rangeStart ?? m.line, end = m.rangeEnd ?? start;
-  if (peers.length) {
-    const expected = cloneQualifiers(m.message), observed = cloneQualifiers(issue.message);
-    if (issue.startLine !== start || issue.endLine < start || issue.endLine > end ||
-        issue.relatedTargets?.length !== peers.length || (expected.type && observed.type !== expected.type) ||
-        expected.members.some((member, i) => member && observed.members[i] !== member)) return 0;
-    let exact = issue.endLine === end;
-    for (const peer of peers) {
-      const other = issue.relatedTargets.find(r => samePath(r.filePath, peer.path) && r.startLine === peer.start &&
-        r.endLine >= r.startLine && r.endLine <= peer.end);
-      if (!other) return 0;
-      if (other.endLine !== peer.end) exact = false;
-    }
-    return exact ? 2 : 1;
-  }
   const symbol = /(?:method|function)\s+['"]([^'"]+)['"]/i.exec(m.message)?.[1];
-  const envyTarget = message => /feature-envious toward ['"]([^'"]+)['"]/i.exec(message)?.[1];
-  if ((symbol ? issue.symbol !== symbol : issue.message !== m.message) ||
-      (envyTarget(m.message) && envyTarget(issue.message) !== envyTarget(m.message))) return 0;
-  if (issue.startLine === start && issue.endLine === end) return 2;
-  if (m.rule === "@extrulesproject/switch-statement-check" && symbol && issue.message === m.message) {
-    if (issue.startLine === issue.endLine && issue.startLine === m.line) return 3;
-    if (end > start && issue.startLine === issue.endLine && issue.startLine >= start && issue.endLine <= end) return 1;
-    // Some older reports counted from the method declaration.
-    return start === end && issue.methodRelativeLine === start ? 1 : 0;
+  const sameSymbol = symbol ? issue.symbol === symbol : issue.message === m.message;
+  const inLabel = intersection(start, end, issue.startLine, issue.endLine) > 0;
+  if (m.rule.endsWith("/switch-statement-check")) {
+    if (sameSymbol && issue.message === m.message) {
+      if (issue.startLine === issue.endLine && issue.startLine === m.line) return 4;
+      if (issue.startLine === start && issue.endLine === end) return 3;
+      if ((end > start && inLabel) || (start === end && issue.methodRelativeLine === start)) return 1;
+    }
+    if (!inLabel || end <= start) return 0;
+    const expectedCases = caseKeys(m.message), observedCases = caseKeys(issue.message);
+    if (expectedCases.size > 1 && [...expectedCases].every(key => observedCases.has(key)) &&
+        (sameSymbol || /^%AM\d+$/.test(issue.symbol))) return 2;
+    // Related-switch diagnostics summarize the cases of multiple statements.
+    return sameSymbol && /^Related switch statements with \d+ combined cases\b/.test(issue.message) ? 1 : 0;
   }
-  // The official detector can report the declaration as a single location,
-  // while the label also records the method's full inclusive range.
+  if (m.rule.endsWith("/feature-envy-check") && sameSymbol && inLabel) {
+    const provider = envyTarget(m.message);
+    return provider && provider === envyTarget(issue.message) ? 3 : 1;
+  }
   const max = message => /\bMax:\s*(\d+)\s*\)/.exec(message)?.[1];
-  const samePointDiagnostic = m.rule === "@extrulesproject/feature-envy-check"
-    ? !!envyTarget(m.message)
-    : m.rule === "@extrulesproject/long-method-check" &&
-      (issue.message === m.message || (!!max(m.message) && max(issue.message) === max(m.message)));
-  if (samePointDiagnostic && symbol && m.line === start && end > start &&
-      issue.startLine === start && issue.endLine === start) return 1;
+  if (m.rule.endsWith("/long-method-check") && inLabel) {
+    if (sameSymbol && issue.startLine === start && issue.endLine === end) return 3;
+    if (!max(m.message) || max(issue.message) !== max(m.message)) return 0;
+    if (sameSymbol && issue.startLine === start) return 2;
+    if (symbol?.includes("%AM") && stableAnonymousName(symbol) === stableAnonymousName(issue.symbol)) return 2;
+    // Some labels start on a decorator immediately before the live declaration.
+    if (adjacentLongMethod(issue, target, start, sameSymbol)) return sameSymbol ? 2 : 1;
+  }
   return 0;
 }
 
@@ -140,8 +201,11 @@ export function evaluateSession(state, selected, info, host, checkAppliedTree) {
   };
   const scans = byMethod("scan.start").filter(row => row.state === "SUCCEEDED").map(row => ({ row, result: response(row) }))
     .filter(({ row, result }) => samePath(result.runDirectory, row.dir) && Array.isArray(result.issues) &&
-      selected.scanFiles.every(file => result.scannedFiles?.some(p => samePath(file, p))));
-  check(scans.length, "现场扫描未覆盖本条样例的全部目标文件");
+      samePath(result.scopePath, state.project) && Array.isArray(result.scannedFiles) &&
+      result.scannedFiles.length === info.baselineScan.scannedFileCount &&
+      !!info.baselineScan.detector?.rulesSha256 && isDeepStrictEqual(result.detector, info.baselineScan.detector) &&
+      selected.scanFiles.every(file => result.scannedFiles.some(p => samePath(file, p))));
+  check(scans.length, "现场扫描的工程范围、检测规则或目标文件与预检不一致");
   const scansWithMatches = scans.map(({ row, result }) => ({
     id: row.id, issues: matchingFindings(result.issues, selected, info.sourceSha256),
   }));

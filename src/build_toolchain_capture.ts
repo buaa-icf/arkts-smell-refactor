@@ -45,6 +45,7 @@ if (directory) {
             "PATH",
             "JAVA_HOME",
             "DEVECO_SDK_HOME",
+            "OHOS_BASE_SDK_HOME",
             "NODE_HOME",
             "OHPM_HOME",
           ].flatMap((key) => (get(key) ? [[key, get(key)]] : [])),

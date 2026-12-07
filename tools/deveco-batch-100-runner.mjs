@@ -12,6 +12,7 @@ const script = fileURLToPath(import.meta.url);
 const moduleRoot = new URL(fs.existsSync(new URL("./e2e_test_skill_ver/case-evidence.mjs", import.meta.url))
   ? "./e2e_test_skill_ver/" : "../e2e_test_skill_ver/", import.meta.url);
 const { ownedRuns, recoveryFacts, evaluateSession } = await import(new URL("case-evidence.mjs", moduleRoot));
+const { runPreflight, runProjectQueue } = await import(new URL("batch-preflight.mjs", moduleRoot));
 const rules = new Set(["feature-envy", "long-method", "switch-statement", "code-clone-fragment"]
   .map(name => "@extrulesproject/" + name + "-check"));
 // Keep the same source/config/resource boundary as Skill's frozen project snapshot.
@@ -51,9 +52,9 @@ function options(argv) {
   const values = {};
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    if (!["--list", "--recover", "--dataset", "--workspace", "--skill-dir", "--output", "--config", "--start", "--end", "--deveco", "--model", "--timeout-seconds"].includes(flag)
+    if (!["--list", "--recover", "--dataset", "--workspace", "--skill-dir", "--output", "--config", "--start", "--end", "--deveco", "--openharmony-sdk", "--model", "--timeout-seconds", "--preflight-only", "--jobs", "--signed"].includes(flag)
         || Object.hasOwn(values, flag)) throw new Error("未知或重复的参数 " + flag);
-    if (flag === "--list" || flag === "--recover") values[flag] = true;
+    if (["--list", "--recover", "--preflight-only", "--signed"].includes(flag)) values[flag] = true;
     else {
       const value = argv[++i];
       if (!value || value.startsWith("--")) throw new Error(flag + " 缺少参数");
@@ -63,6 +64,10 @@ function options(argv) {
   if (values["--recover"] && Object.keys(values).length > 1) throw new Error("--recover 单独使用，按中断日志恢复原任务");
   if (values["--timeout-seconds"] && (!/^\d+$/.test(values["--timeout-seconds"]) ||
       +values["--timeout-seconds"] < 1 || +values["--timeout-seconds"] > 2147483)) throw new Error("--timeout-seconds 无效");
+  if (values["--jobs"] && (!/^\d+$/.test(values["--jobs"]) ||
+      !Number.isSafeInteger(+values["--jobs"]) || +values["--jobs"] < 1))
+    throw new Error("--jobs 必须是正整数");
+  if (values["--list"] && values["--preflight-only"]) throw new Error("--list 不能与 --preflight-only 同时使用");
   return values;
 }
 
@@ -99,9 +104,10 @@ function inside(base, name) {
 function targetUnder(workspace, name) {
   const target = path.resolve(workspace, relativeName(name));
   // Resolve every component; never silently rebind a dataset record via a junction.
-  if (!samePath(fs.realpathSync(target), target) || !inside(workspace, target) || !existsFile(target))
+  const canonical = fs.realpathSync(target);
+  if (!samePath(canonical, target) || !inside(workspace, canonical) || !existsFile(canonical))
     throw new Error("样例指向链接、越界路径或非文件：" + target);
-  return target;
+  return canonical;
 }
 
 function locate(item, workspace) {
@@ -211,7 +217,7 @@ async function invoke(state, journal, command, flags = []) {
   let code;
   try {
     const child = spawn(process.execPath, argv, { cwd: state.dir, windowsHide: true, stdio: ["ignore", out, err],
-      env: { ...process.env, ARKTS_BATCH_RECOVERY_TOKEN: state.recoveryToken ?? "" } });
+      env: { ...process.env, ...state.batchEnv, ARKTS_BATCH_RECOVERY_TOKEN: state.recoveryToken ?? "" } });
     const closed = new Promise((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
     state.pending.pid = child.pid;
     try { writeJson(journal, state); }
@@ -384,19 +390,21 @@ async function recover(journal) {
 
 async function runCase(selected, setup, signal) {
   const caseStart = performance.now(), startedAt = new Date().toISOString();
-  const { item, project, target, repo, report, scanFiles } = selected;
+  const { item, project, target, repo, report } = selected;
   const dir = path.join(setup.output, String(item.ordinal).padStart(3, "0"));
   fs.mkdirSync(dir);
+  const baselineSha256 = setup.checkSource(project);
+  const batchEnv = setup.environment(project);
   const state = { version: 2, ordinal: item.ordinal, recoveryToken: randomUUID(), dir, runs: path.join(dir, "runs"),
-    project, launcher: setup.launcher, config: setup.config, sequence: 0,
-    includeNamedSourceModules: true, baseline: baseline(project) };
+    project, launcher: setup.launcher, config: setup.config, sequence: 0, batchEnv,
+    includeNamedSourceModules: true, baseline: baselineSha256 };
   const info = { ordinal: item.ordinal, filePath: item.filePath, rule: item.messages[0].rule, testKind: item.testKind,
     commitHash: item.commitHash, gitHead: repositoryHead(repo), baselineSha256: state.baseline,
-    sourceSha256: fileHash(target, Buffer.allocUnsafe(65536)), project, startedAt, devecoRunDurationMs: null };
+    sourceSha256: fileHash(target, Buffer.allocUnsafe(65536)), project, startedAt, devecoRunDurationMs: null,
+    baselineScan: { scannedFileCount: setup.preflightScan.scannedFileCount, detector: setup.preflightScan.detector } };
   const journal = setup.journal;
-  const reportFile = path.join(dir, "input.json"), scanFilesFile = path.join(dir, "scan-files.json");
+  const reportFile = path.join(dir, "input.json");
   writeJson(reportFile, report);
-  writeJson(scanFilesFile, scanFiles);
   writeJson(path.join(dir, "sample.json"), info);
   writeJson(journal, state);
   try {
@@ -411,8 +419,8 @@ async function runCase(selected, setup, signal) {
     try {
       host = await setup.runDevecoCase({
         project, item, target, runs: state.runs, recoveryToken: state.recoveryToken, launcher: state.launcher,
-        reportFile, scanFilesFile: scanFiles.length > 1 ? scanFilesFile : undefined,
-        config: state.config, outputDirectory: dir, signal, command: setup.command,
+        reportFile, baselineIssue: setup.baselineIssue,
+        config: state.config, batchEnv, outputDirectory: dir, signal, command: setup.command,
         timeoutMs: setup.timeoutMs, model: setup.model,
         onSpawn(pid) { state.pending.pid = pid; writeJson(journal, state); },
       });
@@ -475,7 +483,14 @@ export async function runBatch(argv, testHost = {}) {
   const args = options(argv);
   const base = testHost.stateRoot ?? path.join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME ||
     path.join(os.homedir(), ".local", "state"), "arkts-smell-refactor", "batch");
-  const journal = path.join(base, "active-case.json");
+  const legacyJournal = path.join(base, "active-case.json");
+  const activeCases = path.join(base, "active-cases");
+  const preflightMarker = path.join(base, "active-preflight.json");
+  const journals = () => [
+    ...(existsFile(legacyJournal) ? [legacyJournal] : []),
+    ...(fs.existsSync(activeCases) ? fs.readdirSync(activeCases).filter(name => /^\d+\.json$/.test(name))
+      .map(name => path.join(activeCases, name)) : []),
+  ];
   let cases, dataset, datasetDigest, workspacePath;
   if (!args["--recover"]) {
     if (!args["--dataset"]) throw new Error("请用 --dataset 指定 JSON 清单");
@@ -502,8 +517,23 @@ export async function runBatch(argv, testHost = {}) {
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   try {
-    if (args["--recover"]) { await recover(journal); return 0; }
-    if (existsFile(journal)) throw new Error("上一条实验未完成。确认相关进程已停止后运行 --recover：" + journal);
+    if (args["--recover"]) {
+      const pending = journals(), marker = existsFile(preflightMarker);
+      if (!pending.length && !marker) throw new Error("当前用户没有待恢复的批量实验");
+      if (marker) {
+        const record = readJson(preflightMarker);
+        if (record.version !== 1 || !Array.isArray(record.active))
+          throw new Error("无法识别批量预检恢复日志：" + preflightMarker);
+        if (record.active.some(({ pid }) => processAlive(pid)))
+          throw new Error("预检进程仍在运行，保留预检记录：" + preflightMarker);
+        fs.unlinkSync(preflightMarker);
+        console.log("已确认预检进程退出，保留预检证据：" + record.output);
+      }
+      for (const journal of pending) await recover(journal);
+      return 0;
+    }
+    if (existsFile(preflightMarker) || journals().length)
+      throw new Error("上次批测未完成。确认相关进程已停止后运行 --recover：" + base);
     const workspace = fs.realpathSync(workspacePath);
     const selected = cases.map(item => locate(item, workspace));
     const entry = launcher(args["--skill-dir"]);
@@ -519,28 +549,66 @@ export async function runBatch(argv, testHost = {}) {
     console.log("批量实验目录：" + output);
     const pkg = path.resolve(path.dirname(entry), "../package-manifest.json");
     const bundle = existsFile(pkg) ? readJson(pkg) : {};
-    const runDevecoCase = testHost.runDevecoCase ?? (await import(new URL("deveco-host.mjs", moduleRoot))).runDevecoCase;
     const settings = path.resolve(path.dirname(entry), "../settings.json");
     const command = args["--deveco"] || (config && readJson(config).deveco) ||
       (existsFile(settings) && readJson(settings).deveco) || "deveco";
     const model = args["--model"], timeoutMs = +args["--timeout-seconds"] * 1000 || undefined;
+    const jobs = +(args["--jobs"] ?? 1), unsigned = !args["--signed"];
+    const openHarmonySdk = args["--openharmony-sdk"] && fs.realpathSync(args["--openharmony-sdk"]);
+    if (openHarmonySdk && !fs.statSync(openHarmonySdk).isDirectory())
+      throw new Error("OpenHarmony SDK 根路径必须为目录：" + openHarmonySdk);
+    const hashSource = target => fileHash(target, Buffer.allocUnsafe(65536));
+    const sources = new Map();
+    for (const item of selected)
+      if (!sources.has(item.project)) sources.set(item.project, baseline(item.project));
+    const checkSource = project => {
+      const expected = sources.get(project);
+      if (baseline(project) !== expected) throw new Error("工程与批量自检基线不一致：" + project);
+      return expected;
+    };
+    const environment = project => {
+      const env = { ARKTS_EMULATOR_UNSIGNED: unsigned ? "1" : "0",
+        ARKTS_BATCH_DEVICE_LOCK: path.join(output, "device.lock"),
+        ...(openHarmonySdk ? { OHOS_BASE_SDK_HOME: openHarmonySdk } : {}),
+        ...(args["--deveco"] ? { ARKTS_BATCH_DEVECO: command } : {}) };
+      if (jobs > 1) {
+        const id = createHash("sha256").update(project).digest("hex").slice(0, 12);
+        env.HVIGOR_USER_HOME = path.join(output, "hvigor", id);
+        fs.mkdirSync(env.HVIGOR_USER_HOME, { recursive: true });
+      }
+      return env;
+    };
     const results = [];
     const summary = { mode: "deveco-run-e2e", command, model, dataset, datasetSha256: datasetDigest, workspace,
       first: cases[0].ordinal, last: cases.at(-1).ordinal, skillDirectory: path.dirname(path.dirname(entry)),
-      skillVersion: bundle.version ?? null, skillSourceDigest: bundle.sourceDigest ?? null,
+      skillVersion: bundle.version ?? null, skillSourceDigest: bundle.sourceDigest ?? null, jobs, unsigned,
       completedRange: false, stopReason: null, results };
-    writeJson(path.join(output, "summary.json"), summary);
-    for (const sample of selected) {
-      if (stopping) break;
-      const result = await runCase(sample, { launcher: entry, output, config, journal, command, model, timeoutMs, runDevecoCase }, controller.signal);
+    const save = () => writeJson(path.join(output, "summary.json"), summary);
+    save();
+    const preflight = await runPreflight(selected, { output, launcher: entry, config, jobs,
+      marker: preflightMarker, stopping: () => stopping, writeJson, checkSource, hashSource, environment });
+    summary.preflight = { passed: preflight.passed, stage: preflight.stage, evidence: preflight.file };
+    summary.stopReason = preflight.stopReason ?? null;
+    save();
+    if (!preflight.passed) return 3;
+    if (args["--preflight-only"]) return 0;
+    fs.mkdirSync(activeCases, { recursive: true });
+    const runDevecoCase = testHost.runDevecoCase ?? (await import(new URL("deveco-host.mjs", moduleRoot))).runDevecoCase;
+    const scans = new Map(preflight.samples.map(row => [row.ordinal, row.scan]));
+    await runProjectQueue(selected, jobs, () => stopping || !!summary.stopReason, async sample => {
+      const journal = path.join(activeCases, String(sample.item.ordinal) + ".json");
+      const preflightScan = scans.get(sample.item.ordinal);
+      const result = await runCase(sample, { launcher: entry, output, config, journal, command, model, timeoutMs,
+        runDevecoCase, environment, checkSource, preflightScan, baselineIssue: readJson(preflightScan.selection) }, controller.signal);
       results.push(result);
-      summary.stopReason = result.recoveryError || result.stopReason || (stopping ? "操作中断" : null);
+      results.sort((a, b) => a.ordinal - b.ordinal);
+      summary.stopReason ??= result.recoveryError || result.stopReason || (stopping ? "操作中断" : null);
       summary.completedRange = !summary.stopReason && results.length === selected.length;
-      writeJson(path.join(output, "summary.json"), summary);
+      save();
       console.log(`[${result.ordinal}] ${result.verdict} durationMs=${result.durationMs} devecoRunDurationMs=${result.devecoRunDurationMs ?? "n/a"} rollbackVerified=${result.rollbackVerified} ${result.reason || ""}`);
       if (!result.rollbackVerified) throw new Error(result.recoveryError + "。恢复日志：" + journal);
-      if (summary.stopReason) break;
-    }
+    });
+    if (stopping && !summary.stopReason) { summary.stopReason = "操作中断"; save(); }
     return !stopping && results.length === selected.length && results.every(r => r.verdict === "PASS") ? 0 : 3;
   } finally {
     process.off("SIGINT", stop);

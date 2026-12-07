@@ -44,6 +44,47 @@ import {
   snapshot,
 } from "./common.js";
 
+/** Use the live detector's exact target and peers for both preparation and baseline tests. */
+export function taskForScannedIssue(
+  issue: Json,
+  original: string,
+  stage: string,
+  inputFile: string,
+): RefactorTask {
+  const targetRelative = relative(issue.absolutePath, original),
+    message = { ...issue.rawMessage };
+  const related = issue.relatedTargets ?? [];
+  for (const r of related) {
+    const replacement = `${path.basename(original)}/${relative(r.filePath, original)}`;
+    for (const old of [
+      r.reportedPath,
+      r.filePath,
+      String(r.reportedPath ?? "").replaceAll("/", "\\"),
+    ].filter(Boolean))
+      message.message = message.message.replaceAll(old, replacement);
+  }
+  message.message = message.message
+    .replaceAll(original, stage)
+    .replaceAll(original.replaceAll("\\", "/"), stage.replaceAll("\\", "/"));
+  writeJson(inputFile, [
+    {
+      filePath: `${path.basename(original)}/${targetRelative}`,
+      sourceProject: path.basename(original),
+      commitHash: issue.commitHash ?? "",
+      messages: [message],
+    },
+  ]);
+  const task = loadDatasetTasks(
+    inputFile,
+    path.dirname(stage),
+  )[0];
+  task.target.related_targets = related.map((r: Json) => ({
+    filePath: `${path.basename(original)}/${relative(r.filePath, original)}`,
+    range: { startLine: r.startLine, endLine: r.endLine },
+  }));
+  return task;
+}
+
 export function prepareCandidate(
   ctx: BridgeContext,
   params: Json,
@@ -93,36 +134,8 @@ export function prepareCandidate(
     throw new BridgeError("BASELINE_CHANGED", "创建快照期间工程已变化");
   const stage = path.join(run, "staging", path.basename(original));
   copyProject(saved, stage);
-  const targetRelative = relative(target, original),
-    message = { ...issue.rawMessage };
-  for (const r of related) {
-    const replacement = `${path.basename(original)}/${relative(r.filePath, original)}`;
-    for (const old of [
-      r.reportedPath,
-      r.filePath,
-      String(r.reportedPath ?? "").replaceAll("/", "\\"),
-    ].filter(Boolean))
-      message.message = message.message.replaceAll(old, replacement);
-  }
-  message.message = message.message
-    .replaceAll(original, stage)
-    .replaceAll(original.replaceAll("\\", "/"), stage.replaceAll("\\", "/"));
-  writeJson(path.join(run, "input.json"), [
-    {
-      filePath: `${path.basename(original)}/${targetRelative}`,
-      sourceProject: path.basename(original),
-      commitHash: issue.commitHash ?? "",
-      messages: [message],
-    },
-  ]);
-  const task = loadDatasetTasks(
-    path.join(run, "input.json"),
-    path.dirname(stage),
-  )[0];
-  task.target.related_targets = related.map((r: Json) => ({
-    filePath: `${path.basename(original)}/${relative(r.filePath, original)}`,
-    range: { startLine: r.startLine, endLine: r.endLine },
-  }));
+  const targetRelative = relative(target, original);
+  const task = taskForScannedIssue(issue, original, stage, path.join(run, "input.json"));
   const taskDir = path.join(run, "backend"),
     { risk } = prepareTask(task, taskDir, ctx.config.linterMode ?? "required");
   if (instructions.trim())

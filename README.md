@@ -68,7 +68,7 @@ DevEco Code 测试版 `@deveco-test/deveco-code@0.1.0-TD.52`（以及正式版 0
 
 TD.52 自动生成的 `.homegraph/` 数据库、锁和日志作为运行缓存处理：不复制到隔离/验证副本，不参与生产变更比较，也不回写原仓库；这不放宽测试、构建配置等文件的修改边界。如果 Agent 内部命令报 `@deveco/deveco-cli-common` 缺失，切换到 Node.js ≥22 后执行 `npm install -g @deveco-test/deveco-code@0.1.0-TD.52 --include=optional` 补齐官方可选依赖。仅升级 Node 并不会自动修复先前的全局包安装。
 
-**HomeCheck 固定使用本仓库自带的 npm 包** `@arkts-refactor/homecheck-runtime@1.0.0`。制品保存在 `vendor/arkts-refactor-homecheck-runtime-1.0.0.tgz`，约 9 MB；安装后位于 `node_modules/@arkts-refactor/homecheck-runtime/`。其中包含 HomeCheck 0.9.9-rc.26、ArkAnalyzer 1.0.92、ArkTS 解析器、编译后的自定义规则、既有补丁、范围外告警过滤和全部运行依赖。
+**HomeCheck 固定使用本仓库自带的 npm 包** `@arkts-refactor/homecheck-runtime@1.1.0`。制品保存在 `vendor/arkts-refactor-homecheck-runtime-1.1.0.tgz`，安装后位于 `node_modules/@arkts-refactor/homecheck-runtime/`。其中包含 HomeCheck 0.9.9-rc.26、ArkAnalyzer 1.0.92、ArkTS 解析器、自定义规则、既有补丁、范围外告警过滤和全部运行依赖。完整规则提交和指纹可在包内 `runtime-manifest.json` 查到。
 
 命令行、DevEco Studio 桥接后端和 OpenCode 桥接后端均使用该包，不再查找工作区、当前目录或 PATH 中的 HomeCheck。旧的 `ARKTS_REFACTOR_HOMECHECK` 和插件 `homecheck` 路径设置不再参与选择，避免误用另一台电脑或旧版本的扫描器。
 
@@ -248,32 +248,24 @@ npm run cli -- run --task-dir "runs/prepared/feature-envy-0001-getTotalCash" --c
 
 自动替换的占位符：`{task_dir}`、`{task_file}`、`{risk_file}`、`{prompt_file}`、`{review_prompt_file}`、`{repair_prompt_file}`、`{project_root}`、`{workspace_root}`、`{target_file}`、`{backend_root}`、`{harmony_root}`。`project_root` 是数据集源仓库根；`harmony_root` 是最近可构建的 Harmony 工程。占位符只替换路径，不执行命令。
 
-## 8. 发行包里的 100 条串行实验
+## 8. 发行包里的 100 条一键验证
 
-完整解压 Skill 的 ZIP。顶层的 `run_batch_100.ps1` 是测试入口，旁边是 `batch-100.json` 和带后端、依赖的 `arkts-smell-refactor/`。在测试机上需要 Node.js 20.19 或更高版本，以及能通过 Skill 环境预检的 DevEco 配置。可以直接使用解压包，也可以用 `-SkillDirectory` 指向已安装的同版本 Skill。
-
-在清单顶部把空白的 `workspaceRoot` 填成源码仓库的**共同父目录**。该目录应直接包含 `applications_settings`、`agc-template-market-harmonyos-demos`、`applications_photos`。JSON 内的 Windows 路径可用正斜杠，相对路径以清单所在目录为准。也可以在运行时用 `-Workspace` 覆盖。清单路径每次由 `-Dataset` 指定。
+完整解压 Skill ZIP，安装 Node.js 22 或更高版本，并配置 DevEco Code 和对应 SDK。将三个源码仓库放在同一个父目录，使用 `-Workspace` 指定该目录，也可填写清单的 `workspaceRoot`。发行包默认使用同目录的 `batch-100.json`。可用 `-Dataset` 指定其他清单，`-SkillDirectory` 指定已安装的同版本 Skill。
 
 ```powershell
-# 在解压目录操作。只列清单时可以留空 workspaceRoot。
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-.\run_batch_100.ps1 -Dataset .\batch-100.json -ListOnly
-
-# 分段执行，序号从 1 开始，包含两端。上一条命令退出后再运行下一段。
-.\run_batch_100.ps1 -Dataset .\batch-100.json -StartOrdinal 1 -EndOrdinal 20
-.\run_batch_100.ps1 -Dataset .\batch-100.json -StartOrdinal 21 -EndOrdinal 40
-
-# 全量执行（47 条 local-test，53 条 instrument-test）
-.\run_batch_100.ps1 -Dataset .\batch-100.json
+.\run_batch_100.ps1 -ListOnly
+.\run_batch_100.ps1 -Workspace D:/source-repositories -Jobs 3 -PreflightOnly
+.\run_batch_100.ps1 -Workspace D:/source-repositories -Jobs 3
 ```
 
-每条样例启动一个 `deveco run` 会话，沿用 Skill 的现场检测、目标匹配、原生子 Agent 编辑和独立验收流程。通过的候选临时应用到工程，校验应用内容及候选证据，再按事务回滚。脚本使用 SHA-256 核验源码、测试、配置和资源恢复到本条开始前的状态。用 `-Model`、`-Deveco` 和 `-TimeoutSeconds` 可配置外层会话。脚本记录清单 `commitHash`、实际 Git HEAD 和目标文件摘要，运行前请将各工程检出到清单提交。
+每次批跑依次查验本段所有样例的现场异味、所有原工程的当前产品编译、所有样例的重构前测试。预检每个 Harmony 工程扫描一次生产源码，记录检测规则提交、范围和实际文件数，并核验样例和克隆对端均在扫描范围。现场异味须唯一命中，测试须产生本轮通过回执。三阶段全部通过后，每条样例才启动一个 `deveco run` 会话，让 Skill 用相同的工程范围重新检测并确认本轮告警，再执行子 Agent 编辑、独立验收和应用回滚。源文件、测试、资源和配置的摘要在预检后及应用回滚时核验。预检只执行本机检测、编译和测试，即使尚未配置模型凭据也可用 `-PreflightOnly` 运行。
 
-正式复评从原数据集生成并显式传入 `-Dataset` 清单。历史补跑中经过校准的定位、源码提交和测试兼容条件应随结果单列。内置检测器规则及范围过滤器来自官方 `homecheck-extrule` 的 `01b5195`，完整提交号随运行时清单打包。
+`-Jobs` 默认 1，配置后允许独立工程同时构建或运行 Skill。同一工程的样例串行使用它的事务和构建缓存，同一模拟器一次执行一项设备测试。默认开启无签名模拟器测试，要求 HDC 能识别唯一模拟器且 Hvigor 插件版本受无签名模式支持。要使用工程签名，传入 `-Signed`。`-StartOrdinal` 和 `-EndOrdinal` 选择含两端的区间，默认处理全部 100 条。清单提交和实际 Git HEAD 分别记录，源码以传入的工作区为准。
 
-同一台机器同时只允许运行一个批测实例。脚本无法确认回滚时会停止并保留证据。上次被强制关闭时，先确认它启动的 Agent、构建和设备进程已结束，再从同一用户运行 `.\run_batch_100.ps1 -Recover`。恢复成功后，按日志中的序号重跑所需区间。每次运行打印结果目录，也可通过 `-OutputDirectory` 指定父目录。`summary.json` 记录本段逐条结果，单条目录保存执行回执、日志和还原核验结果。
+对 `runtimeOS: "OpenHarmony"` 的工程，可传入 `-OpenHarmonySdk` 或在当前会话设置 `OHOS_BASE_SDK_HOME`，指向包含 API 版本目录的独立 OpenHarmony SDK 根位置。编译和重构前测试使用同一份工具链环境回执。
 
-正常取得验收结论并核验还原后，即使单条未通过也会继续。预检缺依赖、命令中断、回执异常或回滚冲突会停止本段。退出码 0 表示本段全部通过、成功列举或成功恢复，3 表示本段有未通过或未完成项，2 表示启动错误或需要检查锁和恢复日志。汇总的 `completedRange` 和 `stopReason` 可区分跑完整段与提前停止。
+`preflight.json` 记录逐条三阶段结果及证据文件。任一阶段失败会停止在该阶段。Skill 阶段的逐条结果在 `summary.json`，可通过 `-OutputDirectory` 选择父目录。独立批跑实例使用同一机器的批测锁。异常中断时，在确认相应 Agent、构建和设备进程退出后执行 `.\run_batch_100.ps1 -Recover`。退出码 0 表示所选操作通过，3 表示范围未通过或有未完成项，2 表示启动或恢复错误。
 
 ### 开发机上的四个专项实验脚本
 

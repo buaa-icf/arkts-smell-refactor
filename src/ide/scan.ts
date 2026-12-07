@@ -61,8 +61,11 @@ export function normalizeIssues(records: unknown, root: string): Json[] {
         typeof message.rule !== "string"
       )
         throw new BridgeError("INVALID_INPUT", "message/rule 必须为字符串");
-      const start = message.rangeStart ?? message.line ?? 1,
-        end = message.rangeEnd ?? start;
+      const clone = message.rule === "@extrulesproject/code-clone-fragment-check"
+        ? /^Code Clone Type-\d+.*?:(\d+)-(\d+)\s+is similar to\s/i.exec(message.message)
+        : null;
+      const start = message.rangeStart ?? (clone ? Number(clone[1]) : message.line ?? 1),
+        end = message.rangeEnd ?? (clone ? Number(clone[2]) : start);
       if (
         !Number.isInteger(start) ||
         !Number.isInteger(end) ||
@@ -93,7 +96,7 @@ export function normalizeIssues(records: unknown, root: string): Json[] {
         endLine: end,
         relatedTargets: related,
         sourceSha256: hash(file),
-        rawMessage: message,
+        rawMessage: clone ? { ...message, rangeStart: start, rangeEnd: end } : message,
         commitHash: String(record.commitHash ?? ""),
         supported:
           message.rule in RULES &&
@@ -215,6 +218,7 @@ export async function scan(
 ): Promise<Json> {
   const root = ctx.root,
     scope = safePath(root, path.resolve(params.scopePath || root));
+  const allowFilteredFiles = !params.files?.length && !isFile(scope);
   let files: string[] = params.files?.length
     ? params.files.map((p: string) => fileInProject(root, p))
     : isFile(scope)
@@ -256,6 +260,7 @@ export async function scan(
       projectPath: root + path.sep,
       repos: [`${path.basename(root)}=${root}`],
       checkFiles: files.map((p) => relative(p, root)),
+      allowFilteredFiles,
       datasetDir: "",
       ohosSdkPath: path.join(sdk, "openharmony/ets"),
       hmsSdkPath: path.join(sdk, "hms/ets"),
@@ -334,7 +339,12 @@ export async function scan(
     !text.includes("[Main] Checking completed.")
   )
     throw scanFailure(ctx, run, "HomeCheck 未完成检测或规则执行出错");
-  if (actual !== files.length)
+  const scanned = summary.scannedFiles;
+  const requested = new Set(files);
+  if (!Array.isArray(scanned) || actual !== scanned.length ||
+      new Set(scanned).size !== scanned.length ||
+      !scanned.every((file: string) => requested.has(file)) ||
+      (!allowFilteredFiles && scanned.length !== files.length))
     throw scanFailure(
       ctx,
       run,
@@ -346,10 +356,16 @@ export async function scan(
       "ARTIFACT_UNAVAILABLE",
       "本轮未生成 issuesReport.json",
     );
+  const scannedSet = new Set(scanned);
   const issues = normalizeIssues(readJson(report), root).filter((i) =>
-    files.includes(i.absolutePath),
+    scannedSet.has(i.absolutePath),
   );
-  return { issues, runDirectory: run, reportPath: report, ...scopeInfo };
+  const detector = readJson(path.join(homecheck, "runtime-manifest.json"));
+  return { issues, runDirectory: run, reportPath: report, ...scopeInfo,
+    scannedFiles: scanned, fileCount: scanned.length, excludedFiles: summary.excludedFiles,
+    detector: { version: detector.runtimeVersion, sourceCommit: detector.sourceCommit,
+      rulesSha256: detector.rulesSha256 },
+  };
 }
 export async function smellCandidateGate(
   ctx: BridgeContext,

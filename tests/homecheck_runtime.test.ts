@@ -115,8 +115,10 @@ test("内置扫描器依赖完整且固定，ArkTS 扫描不需要本机 HomeChe
 test("单个 tgz 可离线全新安装，扫描依赖不借用源仓库或上级 node_modules", async (t) => {
   const npm = which("npm");
   assert(npm);
-  const root = fixture(t),
-    tgz = path.resolve("vendor/arkts-refactor-homecheck-runtime-1.0.0.tgz");
+  const root = fixture(t);
+  const dependency = readJson("package.json").dependencies["@arkts-refactor/homecheck-runtime"];
+  assert(dependency.startsWith("file:vendor/"));
+  const tgz = path.resolve(dependency.slice("file:".length));
   writeJson(path.join(root, "package.json"), {
     name: "runtime-clean-install",
     version: "1.0.0",

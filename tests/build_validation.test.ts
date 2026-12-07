@@ -75,6 +75,7 @@ test("构建显式选择全部 HAP 和本次变更库模块，不误切到 assem
   ]);
   assert(plan.args.includes("--modules"));
   assert.equal(plan.scope, "module-artifacts-not-app");
+  assert.deepEqual(moduleBuildPlan(p.source, [], true).modules, plan.modules);
 });
 
 test("模块 target 按所选 product 匹配；纯库工程仍构建模块产物", (t) => {
@@ -102,6 +103,7 @@ test("模块 target 按所选 product 匹配；纯库工程仍构建模块产物
     "--modules",
     "lib@phone",
   ]);
+  assert.deepEqual(moduleBuildPlan(p.source, [], true).modules, ["lib@phone"]);
 });
 
 test("构建范围无法确定时阻塞，不猜 product、类型或越界模块", (t) => {

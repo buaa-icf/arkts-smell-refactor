@@ -21,7 +21,7 @@ const repository = path.resolve(
 const skillSource = path.join(repository, "skills/arkts-smell-refactor");
 const bridgeRelative = "deveco-plugin/src/main/resources/bridge";
 const batchRunner = "tools/deveco-batch-100-runner.mjs";
-const batchHostModules = ["deveco-host.mjs", "case-evidence.mjs"];
+const batchHostModules = ["deveco-host.mjs", "case-evidence.mjs", "batch-preflight.mjs"];
 const batchDataset = "data/batch-100.json";
 const releaseSources = ["tools/run_batch_100.ps1", batchDataset];
 const releaseNames = releaseSources.map((source) => path.basename(source));

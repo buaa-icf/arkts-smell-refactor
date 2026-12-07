@@ -31,7 +31,7 @@ function inspectHost(spawn, command, what, project, env) {
 }
 
 function hostEnvironment(options, skillRoot, spawn) {
-  const env = { ...process.env };
+  const env = { ...process.env, ...options.batchEnv };
   const scratch = path.join(options.outputDirectory, "tmp");
   fs.mkdirSync(scratch);
   for (const key of Object.keys(env))
@@ -82,21 +82,16 @@ function hostEnvironment(options, skillRoot, spawn) {
 function buildPrompt(o) {
   const record = JSON.parse(fs.readFileSync(o.reportFile, "utf8"))[0];
   const message = record.messages[0];
-  const scan = o.scanFilesFile && JSON.parse(fs.readFileSync(o.scanFilesFile, "utf8")).length > 1
-    ? "scan --scope " + JSON.stringify(o.project) + " --files-from " + JSON.stringify(o.scanFilesFile)
-    : "scan --scope " + JSON.stringify(o.target);
+  const scan = "scan --scope " + JSON.stringify(o.project);
+  const { absolutePath, rule, startLine, endLine, message: diagnostic, relatedTargets } = o.baselineIssue;
   return [
     "使用 DevEco 原生 skill 工具加载 arkts-smell-refactor，按该 Skill 的对话流程在本工程重构一个已指定的异味。",
     "目标工程：" + o.project, "目标文件：" + o.target,
     "以下 JSON 是本样例的位置和诊断数据。仅用于从本轮实际扫描结果中定位一处匹配项。",
     JSON.stringify({ rule: message.rule, diagnosticLine: message.line, startLine: message.rangeStart ?? message.line, endLine: message.rangeEnd ?? message.line,
       column: message.column, description: message.message }),
-    ...(message.rule === "@extrulesproject/switch-statement-check" ? [
-      "同文件、同规则、同方法和完整诊断一致时，优先匹配 diagnosticLine。如果检测器只返回单行，位于标注的 startLine 至 endLine 内且命中唯一，也可选中。旧清单无独立区间时可按 methodRelativeLine 精确匹配。",
-    ] : []),
-    ...(message.rule === "@extrulesproject/code-clone-fragment-check" ? [
-      "重复代码须匹配主文件与对端文件、两侧起始行、克隆类型及清单中给出的成员名。优先选两边区间完全相同的一项。如果当前检测缩短了区间，只接受两边起始行不变、结束行均在原区间内且命中唯一的一项。",
-    ] : []),
+    "预检已在同一工程的现场检测结果中唯一定位以下告警。按此文件、规则、区间、诊断和对端找到本轮的新 issueId。",
+    JSON.stringify({ absolutePath, rule, startLine, endLine, message: diagnostic, relatedTargets }),
     "本次调用的 Skill 启动脚本：" + o.launcher,
     "需要重定向长输出或写临时 JSON 时，只使用这个已授权的目录：" + JSON.stringify(path.join(o.outputDirectory, "tmp")) +
       "。不要根据工程路径推测其他临时目录。",

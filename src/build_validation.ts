@@ -83,6 +83,7 @@ export function addedCompilerErrors(
 export function moduleBuildPlan(
   source: string,
   changedFiles: string[] = [],
+  projectWide = false,
 ): Json {
   const profile = readJson5(path.join(source, "build-profile.json5")),
     products = profile.app?.products ?? [];
@@ -129,11 +130,10 @@ export function moduleBuildPlan(
       throw new Error(`未知模块类型：${module.name}/${type}`);
     active.push({ name: module.name, target: target.name, type, root });
   }
-  const chosen = new Set(
-    active
-      .filter((m) => ["entry", "feature"].includes(m.type))
-      .map((m) => m.name),
-  );
+  // The product builds entry/feature HAPs and shared HSPs. Source HARs
+  // are compiled by their consumers and may have no standalone entry.
+  const installableTypes = projectWide ? ["entry", "feature", "shared"] : ["entry", "feature"];
+  const chosen = new Set(active.filter((m) => installableTypes.includes(m.type)).map((m) => m.name));
   for (const file of changedFiles) {
     const absolute = path.resolve(source, file);
     if (!within(absolute, source)) throw new Error("变更路径越界");

@@ -1,11 +1,20 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-Run one DevEco Code end-to-end Skill session per sample, serially.
+Verify original smells, builds and tests before starting the DevEco Code Skill batch.
 .DESCRIPTION
-Supply the JSON file via -Dataset. Set workspaceRoot in that file to the
+The bundled batch-100.json is used by default. Set workspaceRoot in that file to the
 directory containing the source repositories, or pass -Workspace explicitly.
-With no range specified, the runner processes the entire dataset.
+With no range specified, the runner processes the entire dataset. Unsigned emulator testing is enabled by default.
+.PARAMETER Jobs
+Maximum concurrent projects. Cases sharing a project run serially.
+.PARAMETER PreflightOnly
+Run only the three baseline checks without starting a model session.
+.PARAMETER Signed
+Use normal signing instead of unsigned emulator testing.
+.PARAMETER OpenHarmonySdk
+Optional standalone OpenHarmony SDK root, which contains API-version directories.
+Also accepts the process environment variable OHOS_BASE_SDK_HOME.
 .PARAMETER Recover
 Recover the last interrupted case after confirming that its agent, build and
 device processes have all exited. Run this without a dataset or range.
@@ -26,7 +35,7 @@ Maximum wall time per outer session, in seconds.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
-  [Parameter(Mandatory = $true, ParameterSetName = 'Run')]
+  [Parameter(ParameterSetName = 'Run')]
   [Alias('DatasetPath')]
   [string]$Dataset,
   [Parameter(ParameterSetName = 'Run')][string]$Workspace,
@@ -36,12 +45,16 @@ param(
   [Parameter(ParameterSetName = 'Run')][ValidateRange(0, 2147483647)]
   [int]$EndOrdinal = 0,
   [Parameter(ParameterSetName = 'Run')][switch]$ListOnly,
+  [Parameter(ParameterSetName = 'Run')][switch]$PreflightOnly,
+  [Parameter(ParameterSetName = 'Run')][switch]$Signed,
+  [Parameter(ParameterSetName = 'Run')][ValidateRange(1, 2147483647)][int]$Jobs = 1,
   [Parameter(Mandatory = $true, ParameterSetName = 'Recover')][switch]$Recover,
   [string]$SkillDirectory,
   [Parameter(ParameterSetName = 'Run')][Alias('LogDirectory')]
   [string]$OutputDirectory,
   [Parameter(ParameterSetName = 'Run')][string]$Config,
   [Parameter(ParameterSetName = 'Run')][string]$Deveco,
+  [Parameter(ParameterSetName = 'Run')][string]$OpenHarmonySdk,
   [Parameter(ParameterSetName = 'Run')][string]$Model,
   [Parameter(ParameterSetName = 'Run')][ValidateRange(1, 2147483)][int]$TimeoutSeconds,
   [string]$NodeExe = 'node'
@@ -60,26 +73,35 @@ $runner = Join-Path $SkillDirectory 'scripts/batch-100-runner.mjs'
 if (-not (Test-Path -LiteralPath $runner -PathType Leaf)) {
   throw "Batch runner missing at '$runner'. Extract the complete Skill release next to this script, or pass -SkillDirectory."
 }
-foreach ($module in @('deveco-host.mjs', 'case-evidence.mjs')) {
+foreach ($module in @('deveco-host.mjs', 'case-evidence.mjs', 'batch-preflight.mjs')) {
   if (-not (Test-Path -LiteralPath (Join-Path $SkillDirectory "scripts/e2e_test_skill_ver/$module") -PathType Leaf)) {
     throw "This Skill lacks the DevEco E2E batch runner. Extract the current release or point -SkillDirectory to its arkts-smell-refactor folder."
   }
 }
 $node = Get-Command $NodeExe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $node) { throw 'Node.js 20.19 or newer is required. Set PATH or pass -NodeExe.' }
+if (-not $node) { throw 'Node.js 22 or newer is required. Set PATH or pass -NodeExe.' }
 
 if ($Recover) {
   & $node.Source $runner '--recover'
   exit $LASTEXITCODE
 }
-$runnerArgs = @($runner, '--dataset', $Dataset, '--skill-dir', $SkillDirectory, '--start', "$StartOrdinal")
+if (-not $Dataset) {
+  $Dataset = Join-Path $PSScriptRoot 'batch-100.json'
+  if (-not (Test-Path -LiteralPath $Dataset -PathType Leaf)) {
+    $Dataset = Join-Path $PSScriptRoot '../data/batch-100.json'
+  }
+}
+$runnerArgs = @($runner, '--dataset', $Dataset, '--skill-dir', $SkillDirectory, '--start', "$StartOrdinal", '--jobs', "$Jobs")
 if ($EndOrdinal -gt 0) { $runnerArgs += @('--end', "$EndOrdinal") }
 if ($Workspace) { $runnerArgs += @('--workspace', $Workspace) }
 if ($OutputDirectory) { $runnerArgs += @('--output', $OutputDirectory) }
 if ($Config) { $runnerArgs += @('--config', $Config) }
 if ($Deveco) { $runnerArgs += @('--deveco', $Deveco) }
+if ($OpenHarmonySdk) { $runnerArgs += @('--openharmony-sdk', $OpenHarmonySdk) }
 if ($Model) { $runnerArgs += @('--model', $Model) }
 if ($TimeoutSeconds) { $runnerArgs += @('--timeout-seconds', "$TimeoutSeconds") }
 if ($ListOnly) { $runnerArgs += '--list' }
+if ($PreflightOnly) { $runnerArgs += '--preflight-only' }
+if ($Signed) { $runnerArgs += '--signed' }
 & $node.Source @runnerArgs
 exit $LASTEXITCODE
