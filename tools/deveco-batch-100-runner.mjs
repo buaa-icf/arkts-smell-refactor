@@ -52,9 +52,9 @@ function options(argv) {
   const values = {};
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    if (!["--list", "--recover", "--dataset", "--workspace", "--skill-dir", "--output", "--config", "--start", "--end", "--deveco", "--openharmony-sdk", "--model", "--timeout-seconds", "--preflight-only", "--jobs", "--signed"].includes(flag)
+    if (!["--list", "--recover", "--dataset", "--workspace", "--skill-dir", "--output", "--config", "--start", "--end", "--deveco", "--openharmony-sdk", "--model", "--timeout-seconds", "--preflight-only", "--jobs", "--signed", "--show-trace", "--native-ui"].includes(flag)
         || Object.hasOwn(values, flag)) throw new Error("未知或重复的参数 " + flag);
-    if (["--list", "--recover", "--preflight-only", "--signed"].includes(flag)) values[flag] = true;
+    if (["--list", "--recover", "--preflight-only", "--signed", "--show-trace", "--native-ui"].includes(flag)) values[flag] = true;
     else {
       const value = argv[++i];
       if (!value || value.startsWith("--")) throw new Error(flag + " 缺少参数");
@@ -359,7 +359,8 @@ async function recover(journal) {
   const state = readJson(journal);
   if (![1, 2].includes(state.version) || !path.isAbsolute(state.project) || !path.isAbsolute(state.dir))
     throw new Error("无法识别恢复日志：" + journal);
-  if (processAlive(state.pending?.pid)) throw new Error("命令进程仍在运行，PID " + state.pending.pid);
+  for (const pid of [state.pending?.pid, state.pending?.serverPid])
+    if (processAlive(pid)) throw new Error("命令进程仍在运行，PID " + pid);
   recoverBackendRecords(state);
   // A runner may die between prepare returning and recording its handle. The runs directory
   // belongs to this single case, so only this invocation's prepared task can be recovered.
@@ -421,8 +422,9 @@ async function runCase(selected, setup, signal) {
         project, item, target, runs: state.runs, recoveryToken: state.recoveryToken, launcher: state.launcher,
         reportFile, baselineIssue: setup.baselineIssue,
         config: state.config, batchEnv, outputDirectory: dir, signal, command: setup.command,
-        timeoutMs: setup.timeoutMs, model: setup.model,
+        timeoutMs: setup.timeoutMs, model: setup.model, nativeUI: setup.nativeUI,
         onSpawn(pid) { state.pending.pid = pid; writeJson(journal, state); },
+        onServerSpawn(pid) { state.pending.serverPid = pid; writeJson(journal, state); },
       });
     } finally {
       info.devecoRunDurationMs = Math.round(performance.now() - hostStart);
@@ -459,7 +461,7 @@ async function runCase(selected, setup, signal) {
     }
   } catch (err) {
     // A spawn error before a PID was assigned has no running host process to leave behind.
-    if (state.pending?.command === "deveco run" && !state.pending.pid) state.pending = null;
+    if (state.pending?.command === "deveco run" && !state.pending.pid && !state.pending.serverPid) state.pending = null;
     info.verdict = "BLOCKED";
     info.reason = err.message;
     info.stopReason = err.message;
@@ -582,9 +584,18 @@ export async function runBatch(argv, testHost = {}) {
     const summary = { mode: "deveco-run-e2e", command, model, dataset, datasetSha256: datasetDigest, workspace,
       first: cases[0].ordinal, last: cases.at(-1).ordinal, skillDirectory: path.dirname(path.dirname(entry)),
       skillVersion: bundle.version ?? null, skillSourceDigest: bundle.sourceDigest ?? null, jobs, unsigned,
+      nativeUI: args["--native-ui"] === true,
       completedRange: false, stopReason: null, results };
     const save = () => writeJson(path.join(output, "summary.json"), summary);
     save();
+    if (args["--show-trace"]) {
+      try {
+        const { openTraceWindow } = await import(new URL("watch-trace.mjs", moduleRoot));
+        openTraceWindow(output);
+      } catch (error) {
+        console.warn("无法打开 trace 窗口：" + error.message);
+      }
+    }
     const preflight = await runPreflight(selected, { output, launcher: entry, config, jobs,
       marker: preflightMarker, stopping: () => stopping, writeJson, checkSource, hashSource, environment });
     summary.preflight = { passed: preflight.passed, stage: preflight.stage, evidence: preflight.file };
@@ -599,7 +610,8 @@ export async function runBatch(argv, testHost = {}) {
       const journal = path.join(activeCases, String(sample.item.ordinal) + ".json");
       const preflightScan = scans.get(sample.item.ordinal);
       const result = await runCase(sample, { launcher: entry, output, config, journal, command, model, timeoutMs,
-        runDevecoCase, environment, checkSource, preflightScan, baselineIssue: readJson(preflightScan.selection) }, controller.signal);
+        runDevecoCase, environment, checkSource, preflightScan, nativeUI: summary.nativeUI,
+        baselineIssue: readJson(preflightScan.selection) }, controller.signal);
       results.push(result);
       results.sort((a, b) => a.ordinal - b.ordinal);
       summary.stopReason ??= result.recoveryError || result.stopReason || (stopping ? "操作中断" : null);

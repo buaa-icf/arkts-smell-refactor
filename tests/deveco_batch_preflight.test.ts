@@ -7,6 +7,32 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 const moduleUrl = pathToFileURL(path.resolve("tools/deveco-batch-100-runner.mjs")).href;
+const traceUrl = pathToFileURL(path.resolve("tools/e2e_test_skill_ver/watch-trace.mjs")).href;
+
+test("live trace reads a split Unicode event once and displays only safe tool details", async t => {
+  const { TraceReader, formatTraceEvent } = await import(traceUrl);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "deveco-trace-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "events.jsonl");
+  const secret = "0123456789abcdef0123456789abcdef.synthetic";
+  const lines = [
+    { type: "text", part: { text: "开始 Authorization: Bearer " + secret } },
+    { type: "tool_use", part: { tool: "skill", state: { status: "completed",
+      input: { name: "arkts-smell-refactor", command: secret }, output: secret } } },
+  ].map(event => JSON.stringify(event) + "\n").join("");
+  const bytes = Buffer.from(lines), split = bytes.indexOf(Buffer.from("开")) + 1;
+  const reader = new TraceReader(), seen: string[] = [];
+  const observe = (event: unknown) => seen.push(formatTraceEvent(event));
+  fs.writeFileSync(file, bytes.subarray(0, split));
+  reader.poll(file, observe);
+  assert.deepEqual(seen, []);
+  fs.appendFileSync(file, bytes.subarray(split));
+  reader.poll(file, observe);
+  reader.poll(file, observe);
+  assert.deepEqual(seen, [
+    "开始 Authorization: Bearer [已隐去]", "工具 skill completed arkts-smell-refactor",
+  ]);
+});
 
 const fakeLauncher = String.raw`
 import fs from "node:fs";
@@ -86,7 +112,7 @@ test("every sample must pass live detection, project build and original tests be
   for (const stage of ["scan", "build", "test"]) {
     const f = fixture(t, { failureStage: stage, failureOrdinal: 3 });
     let modelStarted = false;
-    const status = await runBatch(f.args, { ...f.host, runDevecoCase() { modelStarted = true; } });
+    const status = await runBatch([...f.args, "--native-ui"], { ...f.host, runDevecoCase() { modelStarted = true; } });
     assert.equal(status, 3);
     assert.equal(modelStarted, false);
     const report = f.result("preflight.json");
@@ -102,12 +128,13 @@ test("preflight gates form barriers and independent projects overlap without sha
   const f = fixture(t);
   const active = new Set<string>();
   let peak = 0, hosts = 0, deviceLock: string | undefined;
-  const status = await runBatch(f.args, { ...f.host, async runDevecoCase(o: {
-    project: string; batchEnv: { ARKTS_BATCH_DEVICE_LOCK: string; ARKTS_EMULATOR_UNSIGNED: string };
+  const status = await runBatch([...f.args, "--native-ui"], { ...f.host, async runDevecoCase(o: {
+    project: string; nativeUI: boolean; batchEnv: { ARKTS_BATCH_DEVICE_LOCK: string; ARKTS_EMULATOR_UNSIGNED: string };
   }) {
     assert.equal(f.events().filter(e => e.stage === "test" && e.action === "end").length, 2);
     assert.equal(active.has(o.project), false);
     assert.equal(o.batchEnv.ARKTS_EMULATOR_UNSIGNED, "1");
+    assert.equal(o.nativeUI, true);
     deviceLock ??= o.batchEnv.ARKTS_BATCH_DEVICE_LOCK;
     assert.equal(o.batchEnv.ARKTS_BATCH_DEVICE_LOCK, deviceLock);
     hosts++;
@@ -127,6 +154,7 @@ test("preflight gates form barriers and independent projects overlap without sha
   assert.ok(events.every(e => e.unsigned === "1"));
   const summary = f.result("summary.json");
   assert.equal(summary.preflight.passed, true);
+  assert.equal(summary.nativeUI, true);
   assert.equal(summary.completedRange, true);
   assert.ok(summary.results.every((r: { rollbackVerified: boolean }) => r.rollbackVerified));
 });

@@ -4,8 +4,10 @@ import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { startNativeHost } from "./deveco-native.mjs";
 
 const skillName = "arkts-smell-refactor";
+let hostInspection = Promise.resolve();
 function knownHostError(message) {
   if (/review the product agreements|deveco auth consent/i.test(message))
     return "DevEco Code 尚未确认产品协议。请打开 DevEco Code 查看并确认，或手动运行 deveco auth consent。";
@@ -21,16 +23,37 @@ function knownHostError(message) {
     return "DevEco 无法连接模型端点，请检查服务地址和网络";
 }
 // DevEco debug config can contain credentials. Consume it locally and never log its output.
-function inspectHost(spawn, command, what, project, env) {
-  const result = spawn.sync(command, ["debug", what], { cwd: project, env, encoding: "utf8",
-    windowsHide: true, timeout: 30000, maxBuffer: 32 * 1024 * 1024 });
-  if (result.error || result.status !== 0) throw new Error(knownHostError(String(result.stderr)) ||
+async function inspectHost(spawn, command, what, project, env, timeoutMs) {
+  const child = spawn(command, ["debug", what], { cwd: project, env, windowsHide: true,
+    detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+  const limit = 32 * 1024 * 1024;
+  let stdout = "", stderr = "", stopped = false;
+  const result = await new Promise(resolve => {
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (!stopTree(child.pid)) child.kill("SIGKILL");
+    };
+    const timer = setTimeout(stop, timeoutMs);
+    const finish = code => { clearTimeout(timer); resolve(code); };
+    child.once("error", () => finish(null));
+    child.once("close", finish);
+    child.stdout.setEncoding("utf8").on("data", chunk => {
+      if (stopped) return;
+      stdout += chunk;
+      if (stdout.length > limit) stop();
+    });
+    child.stderr.setEncoding("utf8").on("data", chunk => {
+      if (stderr.length < 16384) stderr += chunk;
+    });
+  });
+  if (result !== 0 || stopped) throw new Error(knownHostError(stderr) ||
     "无法读取 DevEco debug " + what + "，请检查 DevEco 启动配置");
-  try { return JSON.parse(result.stdout.trim()); }
+  try { return JSON.parse(stdout.trim()); }
   catch { throw new Error("DevEco debug " + what + " 未返回有效 JSON"); }
 }
 
-function hostEnvironment(options, skillRoot, spawn) {
+async function hostEnvironment(options, skillRoot, spawn) {
   const env = { ...process.env, ...options.batchEnv };
   const scratch = path.join(options.outputDirectory, "tmp");
   fs.mkdirSync(scratch);
@@ -52,7 +75,8 @@ function hostEnvironment(options, skillRoot, spawn) {
   if (options.config) env.ARKTS_BATCH_TOOL_CONFIG = options.config;
   else delete env.ARKTS_BATCH_TOOL_CONFIG;
   const command = options.command ?? "deveco";
-  const discovered = inspectHost(spawn, command, "skill", options.project, env)
+  const debugTimeout = options.nativeUI ? 60000 : 30000;
+  const discovered = (await inspectHost(spawn, command, "skill", options.project, env, debugTimeout))
     .find(skill => skill.name === skillName);
   const loadedRoot = discovered?.location && path.dirname(discovered.location);
   if (!loadedRoot || !sameSkill(skillRoot, loadedRoot))
@@ -61,7 +85,7 @@ function hostEnvironment(options, skillRoot, spawn) {
 
   // A noninteractive run cannot answer a request to open the per-case edit directory.
   // Preserve configured denies (including wildcard rules) without elevating all tool permissions.
-  const effective = inspectHost(spawn, command, "config", options.project, env).permission ?? {};
+  const effective = (await inspectHost(spawn, command, "config", options.project, env, debugTimeout)).permission ?? {};
   const external = effective.external_directory ?? (typeof effective === "string" ? effective : effective["*"]);
   const hasDeny = value => value === "deny" || (value && typeof value === "object" && Object.values(value).some(hasDeny));
   if (!hasDeny(external) && !hasDeny(effective["*"]) && process.env.DEVECO_PERMISSION === undefined) {
@@ -188,13 +212,34 @@ export async function runDevecoCase(o) {
   const args = ["run", "按标准输入的任务运行 arkts-smell-refactor Skill。", "--dir", o.project, "--format", "json",
     "--title", "ArkTS Skill E2E " + o.item.ordinal];
   if (o.model) args.push("-m", o.model);
-  const env = hostEnvironment(o, skillRoot, spawn);
-  let stdout, stderr, child, timer, grace, stop, timedOut = false, stopped = false, killed = false, closed = false;
+  // DevEco debug can initialize the shared default skills on a fresh machine.
+  // Serialize this bootstrap; the servers and model turns use the case concurrency.
+  const inspection = hostInspection.then(() => {
+    o.signal?.throwIfAborted();
+    return hostEnvironment(o, skillRoot, spawn);
+  });
+  hostInspection = inspection.catch(() => {});
+  const env = await inspection;
+  o.signal?.throwIfAborted();
+  let stdout, stderr, child, timer, grace, stop, native, nativeWindowPid, serverStopped = true;
+  let timedOut = false, stopped = false, killed = false, closed = false;
+  let evidenceFile = eventsFile;
   let code = null, signal = null, error;
   try {
     stdout = fs.openSync(eventsFile, "wx");
     stderr = fs.openSync(stderrFile, "wx");
-    child = spawn(o.command ?? "deveco", args, { cwd: o.project, env, windowsHide: true, detached: process.platform !== "win32",
+    const command = o.command ?? "deveco";
+    if (o.nativeUI) {
+      native = startNativeHost({ spawn, command, project: o.project, env, signal: o.signal,
+        ordinal: o.item.ordinal, stderr, outputDirectory: dir });
+      if (native.child.pid) o.onServerSpawn?.(native.child.pid);
+      const address = await native.ready();
+      o.signal?.throwIfAborted();
+      nativeWindowPid = await native.openWindow();
+      o.signal?.throwIfAborted();
+      args.push("--attach", address, "--session", native.sessionId);
+    }
+    child = spawn(command, args, { cwd: o.project, env: native?.env ?? env, windowsHide: true, detached: process.platform !== "win32",
       stdio: ["pipe", stdout, stderr] });
     await new Promise(resolve => {
       let settled = false;
@@ -216,23 +261,51 @@ export async function runDevecoCase(o) {
       if (o.signal?.aborted) stop();
       child.stdin.end(stopped ? undefined : prompt, "utf8");
     });
+    if (native && !stopped && code === 0) {
+      // The attached CLI can exit while its SSE stream is still draining. Read persisted
+      // parts from the same root session so completed tools and the final stop are retained.
+      const history = path.join(dir, "host-server-events.jsonl");
+      const file = fs.openSync(history, "wx");
+      try {
+        for await (const event of native.events()) fs.writeSync(file, JSON.stringify(event) + "\n");
+      } finally { fs.closeSync(file); }
+      evidenceFile = history;
+    }
+  } catch (e) {
+    if (!native) throw e;
+    error ??= e.message;
   } finally {
     clearTimeout(timer);
     clearTimeout(grace);
     if (stop) o.signal?.removeEventListener("abort", stop);
+    if (nativeWindowPid) stopTree(nativeWindowPid);
+    if (native?.child.pid) {
+      serverStopped = native.child.exitCode !== null || native.child.signalCode !== null || stopTree(native.child.pid);
+      if (!serverStopped) {
+        native.child.stdout.destroy();
+        native.child.unref();
+      }
+    }
     if (stdout !== undefined) fs.closeSync(stdout);
     if (stderr !== undefined) fs.closeSync(stderr);
   }
-  let treeStopped = closed && (!stopped || killed);
+  stopped ||= !serverStopped;
+  let treeStopped = serverStopped && (!child?.pid || (closed && (!stopped || killed)));
   if (stopped && treeStopped && process.platform !== "win32") {
     try { process.kill(-child.pid, 0); treeStopped = false; } catch (e) { treeStopped = e.code === "ESRCH"; }
   }
-  const evidence = await hostEvidence(eventsFile, skillRoot);
+  const evidence = await hostEvidence(evidenceFile, skillRoot);
+  if (native?.sessionId && evidence.sessionId !== native.sessionId) {
+    evidence.incomplete = true;
+    evidence.eventError ??= "未在日志中确认原生界面附加的 DevEco 会话";
+  }
   const hostFailure = evidence.incomplete && knownHostError(fs.readFileSync(stderrFile, "utf8"));
   const reason = error || (timedOut ? "外层 DevEco 会话超时" : stopped ? "外层 DevEco 会话已中断" :
     evidence.eventError || hostFailure || (code !== 0 ? "外层 DevEco 未正常退出" : evidence.incomplete ? "宿主会话缺少完整终止事件" :
       !evidence.skillLoaded ? "未确认宿主加载指定版本的 arkts-smell-refactor Skill" : undefined));
-  const result = { ...evidence, code, signal, timedOut, stopped, treeStopped, reason, eventsFile, stderrFile, promptFile, reportFile };
+  const result = { ...evidence, code, signal, timedOut, stopped, treeStopped, reason,
+    eventsFile: evidenceFile, stderrFile, promptFile, reportFile,
+    ...(native ? { nativeSessionId: native.sessionId ?? null, nativeWindowPid: nativeWindowPid ?? null, cliEventsFile: eventsFile } : {}) };
   fs.writeFileSync(reportFile, JSON.stringify(result, null, 2) + "\n", { flag: "wx" });
   return result;
 }

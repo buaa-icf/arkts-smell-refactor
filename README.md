@@ -256,7 +256,8 @@ npm run cli -- run --task-dir "runs/prepared/feature-envy-0001-getTotalCash" --c
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 .\run_batch_100.ps1 -ListOnly
 .\run_batch_100.ps1 -Workspace D:/source-repositories -Jobs 3 -PreflightOnly
-.\run_batch_100.ps1 -Workspace D:/source-repositories -Jobs 3
+.\run_batch_100.ps1 -Workspace D:/source-repositories -Jobs 3 -ShowTrace
+.\run_batch_100.ps1 -Workspace D:/source-repositories -Jobs 2 -NativeUI
 ```
 
 每次批跑依次查验本段所有样例的现场异味、所有原工程的当前产品编译、所有样例的重构前测试。预检每个 Harmony 工程扫描一次生产源码，记录检测规则提交、范围和实际文件数，并核验样例和克隆对端均在扫描范围。现场异味须唯一命中，测试须产生本轮通过回执。三阶段全部通过后，每条样例才启动一个 `deveco run` 会话，让 Skill 用相同的工程范围重新检测并确认本轮告警，再执行子 Agent 编辑、独立验收和应用回滚。源文件、测试、资源和配置的摘要在预检后及应用回滚时核验。预检只执行本机检测、编译和测试，即使尚未配置模型凭据也可用 `-PreflightOnly` 运行。
@@ -264,6 +265,10 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 `-Jobs` 默认 1，配置后允许独立工程同时构建或运行 Skill。同一工程的样例串行使用它的事务和构建缓存，同一模拟器按排队顺序一次执行一项设备测试。默认开启无签名模拟器测试，要求 HDC 能识别唯一模拟器且 Hvigor 插件版本受无签名模式支持。要使用工程签名，传入 `-Signed`。`-StartOrdinal` 和 `-EndOrdinal` 选择含两端的区间，默认处理全部 100 条。清单提交和实际 Git HEAD 分别记录，源码以传入的工作区为准。
 
 对 `runtimeOS: "OpenHarmony"` 的工程，可传入 `-OpenHarmonySdk` 或在当前会话设置 `OHOS_BASE_SDK_HOME`，指向包含 API 版本目录的独立 OpenHarmony SDK 根位置。编译和重构前测试使用同一份工具链环境回执。
+
+Windows 上传入 `-ShowTrace` 会自动打开终端窗口，显示三步预检进度和本批 DevEco Code 会话的实时消息、Skill 和工具调用。显示按样本序号标记，可同时观察并发会话。终端为只读，关闭它后批跑会继续。
+
+Windows 上传入 `-NativeUI` 后，三道预检全部通过才启动 Skill 会话。每条活跃样本使用独立、带鉴权的本地 DevEco Code 服务，自动打开原生终端并附加到批跑正在驱动的同一会话。`-Jobs 2 -NativeUI` 在两个工程并行时打开两个窗口。批跑自动提交任务并推进，关闭终端后会话继续。样本结束时批跑关闭对应服务和终端，留存命令行日志和从服务端同一会话读取的工具记录。
 
 `preflight.json` 记录逐条三阶段结果及证据文件。任一阶段失败会停止在该阶段。Skill 阶段的逐条结果在 `summary.json`，可通过 `-OutputDirectory` 选择父目录。独立批跑实例使用同一机器的批测锁。异常中断时，在确认相应 Agent、构建和设备进程退出后执行 `.\run_batch_100.ps1 -Recover`。退出码 0 表示所选操作通过，3 表示范围未通过或有未完成项，2 表示启动或恢复错误。
 

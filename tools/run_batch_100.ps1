@@ -12,6 +12,10 @@ Maximum concurrent projects. Cases sharing a project run serially.
 Run only the three baseline checks without starting a model session.
 .PARAMETER Signed
 Use normal signing instead of unsigned emulator testing.
+.PARAMETER ShowTrace
+Open a Windows console that shows live DevEco Code Skill trace and preflight progress.
+.PARAMETER NativeUI
+Open one native DevEco Code terminal per active Skill session after preflight.
 .PARAMETER OpenHarmonySdk
 Optional standalone OpenHarmony SDK root, which contains API-version directories.
 Also accepts the process environment variable OHOS_BASE_SDK_HOME.
@@ -47,6 +51,8 @@ param(
   [Parameter(ParameterSetName = 'Run')][switch]$ListOnly,
   [Parameter(ParameterSetName = 'Run')][switch]$PreflightOnly,
   [Parameter(ParameterSetName = 'Run')][switch]$Signed,
+  [Parameter(ParameterSetName = 'Run')][switch]$ShowTrace,
+  [Parameter(ParameterSetName = 'Run')][switch]$NativeUI,
   [Parameter(ParameterSetName = 'Run')][ValidateRange(1, 2147483647)][int]$Jobs = 1,
   [Parameter(Mandatory = $true, ParameterSetName = 'Recover')][switch]$Recover,
   [string]$SkillDirectory,
@@ -103,5 +109,7 @@ if ($TimeoutSeconds) { $runnerArgs += @('--timeout-seconds', "$TimeoutSeconds") 
 if ($ListOnly) { $runnerArgs += '--list' }
 if ($PreflightOnly) { $runnerArgs += '--preflight-only' }
 if ($Signed) { $runnerArgs += '--signed' }
+if ($ShowTrace) { $runnerArgs += '--show-trace' }
+if ($NativeUI) { $runnerArgs += '--native-ui' }
 & $node.Source @runnerArgs
 exit $LASTEXITCODE
