@@ -270,7 +270,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 
 Windows 上传入 `-ShowTrace` 会自动打开终端窗口，显示三步预检进度和本批 DevEco Code 会话的实时消息、Skill 和工具调用。显示按样本序号标记，可同时观察并发会话。终端为只读，关闭它后批跑会继续。
 
-Windows 上传入 `-NativeUI` 后，三道预检全部通过才启动 Skill 会话。每条活跃样本使用独立、带鉴权的本地 DevEco Code 服务，自动打开原生终端并附加到批跑正在驱动的同一会话。`-Jobs 2 -NativeUI` 在两个工程并行时打开两个窗口。批跑自动提交任务并推进，关闭终端后会话继续。样本结束时批跑关闭对应服务和终端，留存命令行日志和从服务端同一会话读取的工具记录。
+Windows 上传入 `-NativeUI` 后，三道预检全部通过才启动 Skill 会话。每条活跃样本使用独立、带鉴权的本地 DevEco Code 服务，自动打开原生终端并附加到批跑正在驱动的同一会话。`-Jobs 2 -NativeUI` 在两个工程并行时打开两个窗口。批跑自动提交任务并推进，关闭终端后会话继续。样本结束时批跑通知对应终端正常退出，Windows Terminal 默认会自动关闭该窗口。命令行日志和同一服务端会话的工具记录保留在结果目录。
 
 `preflight.json` 记录逐条三阶段结果及证据文件。任一阶段失败会停止在该阶段。Skill 阶段的逐条结果在 `summary.json`，可通过 `-OutputDirectory` 选择父目录。独立批跑实例使用同一机器的批测锁。异常中断时，在确认相应 Agent、构建和设备进程退出后执行 `.\run_batch_100.ps1 -Recover`。退出码 0 表示所选操作通过，3 表示范围未通过或有未完成项，2 表示启动或恢复错误。
 

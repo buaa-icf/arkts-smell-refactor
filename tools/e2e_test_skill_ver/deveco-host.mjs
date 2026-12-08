@@ -278,7 +278,10 @@ export async function runDevecoCase(o) {
     clearTimeout(timer);
     clearTimeout(grace);
     if (stop) o.signal?.removeEventListener("abort", stop);
-    if (nativeWindowPid) stopTree(nativeWindowPid);
+    if (native) {
+      const closedWindow = await native.closeWindow(nativeWindowPid).catch(() => false);
+      if (!closedWindow && nativeWindowPid) stopTree(nativeWindowPid);
+    }
     if (native?.child.pid) {
       serverStopped = native.child.exitCode !== null || native.child.signalCode !== null || stopTree(native.child.pid);
       if (!serverStopped) {
