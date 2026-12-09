@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { batchRecoveryOwner } from "../batch_owner.js";
-import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { acquireOwnedLock } from "../owned_lock.js";
+import { lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { createTwoFilesPatch } from "diff";
 import type { PluginConfig } from "./config.js";
@@ -89,10 +90,14 @@ async function save(run: string, transaction: Transaction): Promise<void> {
 export async function withApplicationLock<T>(config: Pick<PluginConfig, "runs">, work: () => Promise<T>): Promise<T> {
   await mkdir(config.runs, { recursive: true });
   const path = resolve(config.runs, ".apply.lock");
-  const lock = await open(path, "wx").catch(() => { throw new Error(`另一个应用事务正在执行，或需检查遗留锁：${path}`); });
-  const owner = batchRecoveryOwner();
-  try { await lock.writeFile(owner ? JSON.stringify(owner) : String(process.pid)); return await work(); }
-  finally { await lock.close(); await unlink(path); }
+  let release: () => void;
+  try { release = acquireOwnedLock(path, batchRecoveryOwner() ?? process.pid); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    throw new Error(`另一个应用事务正在执行，或需检查遗留锁：${path}`);
+  }
+  try { return await work(); }
+  finally { release(); }
 }
 
 async function rollback(candidate: Candidate, run: string, files: Payload[], transaction: Transaction): Promise<Transaction> {

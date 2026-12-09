@@ -282,6 +282,7 @@ export function prepareTask(
   task: RefactorTask,
   taskDir: string,
   mode: "required" | "skip" = "required",
+  verificationOwner: "agent" | "platform" = "agent",
 ): { risk: Json; smoke: Json; contract: Json } {
   fs.mkdirSync(taskDir, { recursive: true });
   const risk = analyzeRisks(task);
@@ -294,7 +295,7 @@ export function prepareTask(
     contract = preparePublicContract(task, taskDir);
   writeText(
     path.join(taskDir, "refactor-prompt.md"),
-    buildRefactorPrompt(task, risk, mode),
+    buildRefactorPrompt(task, risk, mode, verificationOwner),
   );
   writeText(
     path.join(taskDir, "review-prompt.md"),

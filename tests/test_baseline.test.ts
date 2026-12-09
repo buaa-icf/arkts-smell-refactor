@@ -162,6 +162,7 @@ test("基线准备错误和持久化文件均脱敏", async (t) => {
 
 for (const scenario of [
   "introduced-assertion",
+  "introduced-assertion-cleanup-blocked",
   "existing-assertion",
   "different-assertion",
   "existing-test-compile",
@@ -198,11 +199,27 @@ for (const scenario of [
       const dir = "feature/.test/default/intermediates/test/coverage_data";
       fs.mkdirSync(dir, {recursive:true});
       let result = ${JSON.stringify(failure)};
-      if (before && scenario === "introduced-assertion") result = ${JSON.stringify(success())};
+      if (before && scenario.startsWith("introduced-assertion")) result = ${JSON.stringify(success())};
       if (before && scenario === "different-assertion") result = result.replace("assertion false", "different assertion");
       fs.writeFileSync(path.join(dir, "test_result.txt"), result);
     `,
     );
+    const remove = fs.rmSync;
+    let retainedBaseline: string | undefined;
+    if (scenario === "introduced-assertion-cleanup-blocked") {
+      t.mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => {
+        const manifest = path.join(p.taskDir, "test-results.json");
+        if (fs.existsSync(manifest)) {
+          const plan = readJson(manifest).plan;
+          const baseline = plan && path.join(path.dirname(plan), "baseline", "validation-workspace.json");
+          if (baseline && fs.existsSync(baseline) && target === readJson(baseline).path) {
+            retainedBaseline = String(target);
+            throw Object.assign(new Error("validation workspace is in use"), { code: "EPERM" });
+          }
+        }
+        remove(target, options);
+      });
+    }
     try {
       const code = await hvigorGate(
         p.taskDir,
@@ -212,7 +229,7 @@ for (const scenario of [
         "auto-test",
       );
       const expected =
-        scenario === "introduced-assertion"
+        scenario.startsWith("introduced-assertion")
           ? "INTRODUCED_TEST_FAILURE"
           : scenario === "different-assertion"
             ? "TEST_BASELINE_INCONCLUSIVE"
@@ -231,10 +248,12 @@ for (const scenario of [
       assert.equal(report.classification, expected);
       assert.equal(report.repairable, expected === "INTRODUCED_TEST_FAILURE");
       assert.match(readText(p.target), /candidate/);
+      if (scenario === "introduced-assertion-cleanup-blocked") assert.ok(retainedBaseline);
     } finally {
       const metadata = path.join(p.taskDir, "validation-workspace.json");
       if (fs.existsSync(metadata))
-        fs.rmSync(readJson(metadata).path, { recursive: true, force: true });
+        remove(readJson(metadata).path, { recursive: true, force: true });
+      if (retainedBaseline) remove(retainedBaseline, { recursive: true, force: true });
     }
   });
 }

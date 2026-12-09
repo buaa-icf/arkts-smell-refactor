@@ -55,7 +55,6 @@ function cacheFiles(target: string): string[] | undefined {
     noLinkedAncestors(directory);
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       const file = childPath(target, path.relative(target, path.join(directory, entry.name)));
-      noLinkedAncestors(directory);
       const current = fs.lstatSync(file);
       // OHPM creates dependency links inside its cache. Treat them as leaves:
       // never enumerate their targets or archive target files, even for internal links.
@@ -73,10 +72,9 @@ function cacheFiles(target: string): string[] | undefined {
 function removeWithoutFollowingLinks(target: string): void {
   noLinkedAncestors(target);
   const remove = (entry: string): void => {
-    // Check ancestors again before every destructive operation. A directory that
-    // was replaced with a junction after inspection must not redirect a child path.
-    noLinkedAncestors(path.dirname(entry));
     const stat = fs.lstatSync(entry);
+    // Recheck ancestors at the operation that follows the lexical type check.
+    // A directory replaced with a junction must not redirect a removal.
     if (stat.isSymbolicLink()) {
       if (entry === target) throw new Error("缓存根已被替换为符号链接或 junction：" + entry);
       noLinkedAncestors(path.dirname(entry));
@@ -122,9 +120,11 @@ function removeCache(target: string, result: CacheCleanupReport, archive?: { tas
   try {
     const files = cacheFiles(target);
     if (!files) return;
-    if (archive) preserveTestReports(archive.taskDir, target, files, archive.label, result);
-    // Recheck after archiving, then delete entries without following dependency links.
-    cacheFiles(target);
+    if (archive) {
+      preserveTestReports(archive.taskDir, target, files, archive.label, result);
+      // Archiving can take time. Recheck before removing the original cache entries.
+      cacheFiles(target);
+    }
     removeWithoutFollowingLinks(target);
     result.removed.push(target);
   } catch (error) {

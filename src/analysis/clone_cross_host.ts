@@ -24,6 +24,7 @@ export interface CrossHostCloneEvidence {
     controllers: (LocatedFact & { captures: string[] })[];
     uiRoots: LocatedFact[];
     lifecycle: LocatedFact[];
+    constructors: SignatureFact[];
     memberTypes: (SignatureFact & { type: string; decorators: string[]; static: boolean })[];
     staticEntries: SignatureFact[];
   }[];
@@ -244,11 +245,15 @@ export function analyzeCrossHostClone(inputs: CrossHostCloneInput[]): CrossHostC
         signature: m.signature, decorators: m.decorators, static: m.static }));
     const staticEntries = declarations.filter(m => m.static).slice(0, 6)
       .map(m => ({ ...fact(m.name, m.start, m.end), signature: m.signature }));
+    const constructors = owner.kind === "class"
+      ? declarations.filter(m => m.name === "constructor" && m.body !== null && !m.static).slice(0, 4)
+        .map(m => ({ ...fact(m.name, m.start, m.end), signature: m.signature }))
+      : [];
     profiles.push({ filePath: input.filePath, reportStartLine: startLine, reportEndLine: endLine,
       hostReportStartLine: Math.max(startLine, lineAt(source, owner.start)),
       hostReportEndLine: Math.min(endLine, lineAt(source, owner.end)),
       host: { ...fact(owner.name, owner.start, owner.end), kind: owner.kind, decorators: owner.decorators },
-      controllers, uiRoots, lifecycle: lifecycle.slice(0, MAX_FACTS), memberTypes, staticEntries });
+      controllers, uiRoots, lifecycle: lifecycle.slice(0, MAX_FACTS), constructors, memberTypes, staticEntries });
     const identity = path.posix.normalize((input.identityPath ?? input.filePath).replace(/\\/g, "/"));
     const canonical = process.platform === "win32" || /^[A-Za-z]:\//.test(identity) ? identity.toLowerCase() : identity;
     identities.add(`${canonical}#${owner.open}`);
@@ -260,6 +265,8 @@ export function analyzeCrossHostClone(inputs: CrossHostCloneInput[]): CrossHostC
 
 export function crossHostCloneHints(evidence: CrossHostCloneEvidence): string[] {
   const hints = ["克隆实例属于不同宿主；根据下列实际声明与生命周期边界选择共享范围，保留各宿主原有公开入口和独立状态。"];
+  if (evidence.hosts.some(profile => profile.host.kind === "class"))
+    hints.push("共享类逻辑时逐个核对原类的构造入口，包括隐式构造器。若引入受保护的基类构造器，原先可公开 new 的子类应提供参数与可见性相容的公开转发构造器，或使用组合保留原构造方式。共享签名沿用已有具体类型与可选性。需要复用惰性创建时，各原类保留各自静态缓存，在调用点传入返回原类型的工厂回调（如 () => new ExistingClass()）。共享普通函数需要接收者时使用显式的具名类型参数；构造留在原类、this 留在有实例接收者的成员方法中。");
   const location = (file: string, value: LocatedFact) => `${file}:${value.startLine}-${value.endLine} ${value.name}`;
   for (const profile of evidence.hosts) {
     const { filePath, host } = profile;
@@ -267,6 +274,7 @@ export function crossHostCloneHints(evidence: CrossHostCloneEvidence): string[] 
     if (profile.controllers.length) hints.push(`框架控制器构造：${profile.controllers.map(c => `${location(filePath, c)}${c.captures.length ? "，捕获 this." + c.captures.join("/this.") : ""}`).join("；")}。这些调用可能依赖组件创建上下文；优先保留原宿主构造及 builder 绑定，再评估可共享的普通逻辑或具名配置类型，不能仅按文本相似度移动构造。`);
     if (profile.uiRoots.length) hints.push(`报告所在路由容器：${profile.uiRoots.map(r => location(filePath, r)).join("；")}。抽取内部 UI 时保留容器及其完整 modifier 链的宿主归属，避免把路由根与生命周期一起移入新的共享子组件。`);
     if (profile.lifecycle.length) hints.push(`宿主生命周期：${profile.lifecycle.map(l => location(filePath, l)).join("；")}。保持初始化、清理和状态读取的原时序与接收者。`);
+    if (profile.constructors?.length) hints.push(`原构造签名：${profile.constructors.map(c => `${location(filePath, c)} ${c.signature}`).join("；")}。`);
     if (profile.memberTypes.length) hints.push(`相关显式声明/签名：${profile.memberTypes.map(m => `${location(filePath, m)} ${m.signature}`).join("；")}。共享参数、返回值和回调需接纳这些原类型及可选值；新建对象字面量应有可见的具名类型或原 API 的明确上下文类型，不能因抽取丢失类型约束。`);
     if (profile.staticEntries.length) hints.push(`静态入口/状态：${profile.staticEntries.map(s => `${location(filePath, s)} ${s.signature}`).join("；")}。共享实现时保留入口与各宿主静态实例的独立性。`);
   }

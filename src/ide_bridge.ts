@@ -273,11 +273,13 @@ export async function bridgeGateMain(args: string[]): Promise<number> {
   if (!config.runs || !isDir(config.runs))
     throw new BridgeError("PATH_OUTSIDE_ROOT", "插件 gate 只允许使用任务副本");
   const source = safePath(config.runs, options["source-root"]),
-    taskDir = safePath(config.runs, options["task-dir"]);
+    taskDir = safePath(config.runs, options["task-dir"]),
+    baseline = options["baseline-project"] ? safePath(config.runs, options["baseline-project"]) : undefined;
   return smellCandidateGate(
     new BridgeContext(config, source, options.scanner),
     taskDir,
     source,
+    baseline,
   );
 }
 if (

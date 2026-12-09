@@ -3,12 +3,13 @@ import path from "node:path";
 import type { Json, CommandResult } from "../models.js";
 import { taskFromJson } from "../models.js";
 import { batchRecoveryOwner } from "../batch_owner.js";
-import { hash, isTest, readJson, readText, writeJson, writeText } from "../utils.js";
+import { acquireOwnedLock } from "../owned_lock.js";
+import { copyFile, hash, isTest, readJson, readText, writeJson, writeText } from "../utils.js";
 import { freshCopy, syncProductionChanges } from "../workspace.js";
-import { relocateFrozenTestPlan } from "../test_plan.js";
 import { normalizeAgentPromptPaths } from "../gate.js";
 import { buildFailureReport } from "../runner.js";
 import { buildRepairPrompt } from "../prompts.js";
+import { longMethodStructure } from "../analysis/long_method_structure.js";
 import { assertTaskOpen } from "./lifecycle.js";
 import {
   BridgeContext, BridgeError, allowedProduction, configurationDigest,
@@ -40,28 +41,45 @@ export function openWorkspace(ctx: BridgeContext, params: Json, run: string): Js
   const [preparedRun, prepared] = loadRun(ctx, params.taskHandle, "prepared.json");
   unchanged(ctx, preparedRun, prepared);
   const original = prepared.originalRoot,
-    originalStage = path.join(preparedRun, "staging", path.basename(original)),
-    stage = path.join(run, "staging", path.basename(original)),
+    originalStage = safePath(preparedRun, path.join(preparedRun, "staging", path.basename(original))),
+    hasPreparedStage = fs.existsSync(originalStage),
+    reusePreparedStage = prepared.platformVerification === true && hasPreparedStage,
+    stage = reusePreparedStage ? originalStage : path.join(run, "staging", path.basename(original)),
     taskDir = path.join(run, "backend"),
     editDirectory = path.join(run, "edit"),
     promptFile = path.join(run, "prompts", "refactor.md");
-  if (fs.existsSync(originalStage) && !same(snapshot(originalStage), prepared.baselineFiles))
+  if (hasPreparedStage && !same(snapshot(originalStage), prepared.baselineFiles))
     throw new BridgeError("CANDIDATE_CHANGED", "准备阶段的选测来源已变化");
-  copyProject(path.join(preparedRun, "baseline"), stage);
+  if (!reusePreparedStage) copyProject(path.join(preparedRun, "baseline"), stage);
   copyArtifacts(path.join(preparedRun, "backend"), taskDir, path.dirname(originalStage), path.dirname(stage),
     { root: stage, files: prepared.baselineFiles });
   freshCopy(stage, editDirectory, true);
   const editBaseline = snapshot(editDirectory);
   if (Object.keys(editBaseline).some(isTest)) throw new BridgeError("INVALID_INPUT", "编辑副本包含测试文件");
-  writeText(promptFile, editPrompt(readText(path.join(taskDir, "refactor-prompt.md")), taskDir, stage, editDirectory));
+  const prompt = editPrompt(readText(path.join(taskDir, "refactor-prompt.md")), taskDir, stage, editDirectory);
+  let draftFile: string | undefined;
+  if (prepared.platformVerification && prepared.issue?.smellType === "long-method") {
+    const task = taskFromJson(readJson(path.join(taskDir, "task.json")));
+    const editTarget = safePath(editDirectory, path.join(editDirectory, prepared.targetRelativePath));
+    const { draft, draftKind } = longMethodStructure(task, readText(editTarget), true);
+    if (typeof draft === "string") {
+      draftFile = path.join(run, "prompts", "refactor-draft.ets");
+      writeText(draftFile, draft);
+      const focus = draftKind === "builder" ? "调用位置、原始状态读取和完整修饰符链" : "提前返回、参数类型、副作用顺序和异常路径";
+      writeText(promptFile, `平台从本轮源码整理了同宿主提取草稿。草稿：${draftFile}\n` +
+        `先核对草稿与 ${editTarget} 的差异，确认${focus}保持后，将草稿复制到该编辑副本的目标文件。保留草稿已明确补齐的语句分号，遇到有证据的冲突再定向修改。草稿必须经过本轮全部验收。\n\n` + prompt);
+    }
+  }
+  if (!draftFile) writeText(promptFile, prompt);
   unchanged(ctx, preparedRun, prepared);
   const workspaceId = path.basename(run);
   writeJson(path.join(run, "workspace.json"), {
     schemaVersion: 1, workspaceId, taskHandle: prepared.taskHandle,
     originalRoot: original, configDigest: prepared.configDigest, preparedSha256: hash(path.join(preparedRun, "prepared.json")),
+    ...(reusePreparedStage ? { reusePreparedStage } : {}),
     editBaseline, artifactFiles: snapshot(taskDir), validations: 0,
   });
-  return { workspaceId, taskHandle: prepared.taskHandle, editDirectory, promptFile, runDirectory: run,
+  return { workspaceId, taskHandle: prepared.taskHandle, editDirectory, promptFile, runDirectory: run, ...(draftFile ? { draftFile } : {}),
     scanScope: prepared.scanScope, maxRepairAttempts: MAX_VALIDATIONS - 1 };
 }
 
@@ -69,6 +87,7 @@ export function openWorkspace(ctx: BridgeContext, params: Json, run: string): Js
 export async function validateWorkspace(
   ctx: BridgeContext, params: Json, run: string, runner: PipelineRunner = runPipelineLogged,
 ): Promise<Json> {
+  const started = performance.now();
   const [workspaceRun, workspace] = loadRun(ctx, params.workspaceId, "workspace.json");
   if (workspace.lifecycle === "FINISHED")
     throw new BridgeError("TASK_FINISHED", "工作区已收尾，请复验已封存候选或重新准备任务");
@@ -76,15 +95,14 @@ export async function validateWorkspace(
       !Number.isInteger(workspace.validations) || workspace.validations < 0)
     throw new BridgeError("INVALID_INPUT", "工作区记录无效");
   const lockPath = safePath(workspaceRun, path.join(workspaceRun, ".validate.lock"));
-  let lock: number;
-  try { lock = fs.openSync(lockPath, "wx"); }
+  let release: () => void;
+  try { release = acquireOwnedLock(lockPath, { ...(batchRecoveryOwner() ?? { pid: process.pid }), runDirectory: run }); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST")
       throw new BridgeError("WORKSPACE_BUSY", "工作区正在验收或有中断遗留锁，请先检查已有运行记录");
     throw error;
   }
   try {
-    fs.writeFileSync(lock, JSON.stringify({ ...(batchRecoveryOwner() ?? { pid: process.pid }), runDirectory: run }));
     // Reload under the lock so two processes cannot consume the same attempt.
     const current = readJson(path.join(workspaceRun, "workspace.json"));
     if (!same(current, workspace)) throw new BridgeError("WORKSPACE_CHANGED", "工作区状态已变化，请重新读取");
@@ -96,7 +114,8 @@ export async function validateWorkspace(
       throw new BridgeError("CANDIDATE_CHANGED", "工作区所关联的准备记录已变化");
     unchanged(ctx, preparedRun, prepared);
     const original = prepared.originalRoot,
-      workspaceStage = safePath(workspaceRun, path.join(workspaceRun, "staging", path.basename(original))),
+      stageOwner = workspace.reusePreparedStage === true && prepared.platformVerification === true ? preparedRun : workspaceRun,
+      workspaceStage = safePath(stageOwner, path.join(stageOwner, "staging", path.basename(original))),
       edit = safePath(workspaceRun, path.join(workspaceRun, "edit")),
       workspaceTask = safePath(workspaceRun, path.join(workspaceRun, "backend")),
       stage = path.join(run, "staging", path.basename(original)),
@@ -113,20 +132,26 @@ export async function validateWorkspace(
     if (deleted.length || changed.some(name => !allowedProduction(name)))
       throw new BridgeError("INVALID_INPUT", "编辑副本包含测试、配置、删除或其他非生产修改，未执行验收");
     if (!changed.length) throw new BridgeError("NO_CHANGES", "编辑副本没有生产修改，未执行验收");
-    copyProject(edit, incoming);
-    if (!same(snapshot(incoming), submitted) || !same(snapshot(edit), submitted))
+    const overlay = Object.fromEntries(changed.map(name => [name, submitted[name]]));
+    for (const name of changed) copyFile(safePath(edit, path.join(edit, name)), path.join(incoming, name));
+    if (!same(snapshot(incoming), overlay) || !same(snapshot(edit), submitted))
       throw new BridgeError("WORKSPACE_CHANGED", "复制期间编辑内容变化，请停止编辑后重新验收");
     copyProject(path.join(preparedRun, "baseline"), stage);
+    if (!fs.existsSync(path.join(workspaceTask, "baseline-test-plan.json")))
+      throw new BridgeError("CANDIDATE_CHANGED", "工作区缺少冻结选测计划");
     copyArtifacts(workspaceTask, taskDir, path.dirname(workspaceStage), path.dirname(stage));
-    relocateFrozenTestPlan(workspaceTask, taskDir, workspaceStage, stage);
     // This writes only to this attempt's full validation copy, never the original project.
     const log = (text: string) => ctx.log(text + "\n");
-    const synced = syncProductionChanges(incoming, stage, log, log);
+    const synced = syncProductionChanges(incoming, stage, log, log, "verified-overlay");
     if (synced !== 0) throw new BridgeError("INVALID_INPUT", "无法接收外部生产修改（code=" + synced + "）");
     const frozenSource = snapshot(stage), attempt = workspace.validations;
+    if (Object.entries(prepared.baselineFiles).some(([name, digest]) => !Object.hasOwn(overlay, name) && frozenSource[name] !== digest) ||
+        Object.keys(frozenSource).some(name => !Object.hasOwn(overlay, name) && !Object.hasOwn(prepared.baselineFiles, name)))
+      throw new BridgeError("CANDIDATE_CHANGED", "验收副本在外层编辑范围之外发生变化");
     if (same(frozenSource, prepared.baselineFiles))
       throw new BridgeError("NO_CHANGES", "保留原源码格式后没有生产修改，未执行验收");
-    const plan = pipelineConfig(ctx, taskDir, "validate");
+    const plan = pipelineConfig(ctx, taskDir, "validate", path.join(preparedRun, "baseline"));
+    plan.overlapReview = prepared.platformVerification === true;
     plan.agentPolicy = { ...plan.agentPolicy, editingOwner: "external", externalAttempt: attempt };
     workspace.validations++;
     workspace.lastRunDirectory = run;
@@ -134,7 +159,9 @@ export async function validateWorkspace(
     writeJson(path.join(run, "external-submission.json"), { workspaceId: workspace.workspaceId, attempt, submitted });
     const protectedEvidence = snapshot(taskDir);
     ctx.emit("workflow.changed", { status: "外部修改已冻结，正在执行门禁与独立评审…" });
+    const frozen = performance.now();
     const result = await runner(ctx, taskDir, plan);
+    const validated = performance.now();
     result.externalWorkspaceId = workspace.workspaceId;
     result.externalAttempt = attempt;
     for (const step of result.steps ?? [])
@@ -157,7 +184,7 @@ export async function validateWorkspace(
       if (repairEligible) {
         repairPromptFile = path.join(workspaceRun, "prompts", `repair-${attempt + 1}.md`);
         writeText(repairPromptFile, editPrompt(buildRepairPrompt(task, readJson(path.join(taskDir, "risk-report.json")),
-          failure, attempt + 1, ctx.config.linterMode ?? "required"), taskDir, stage, edit));
+          failure, attempt + 1, ctx.config.linterMode ?? "required", prepared.platformVerification ? "platform" : "agent"), taskDir, stage, edit));
       }
     }
     const response = freezeCandidate(ctx, run, stage, original, preparedRun, prepared, result, prepared.configDigest);
@@ -167,9 +194,12 @@ export async function validateWorkspace(
     workspace.lastVerdict = response.result.verdict;
     workspace.repairEligible = repairEligible;
     writeJson(path.join(workspaceRun, "workspace.json"), workspace);
+    writeJson(path.join(run, "external-timing.json"), {
+      freezeMs: Math.round(frozen - started), validationMs: Math.round(validated - frozen),
+      finalizeMs: Math.round(performance.now() - validated),
+    });
     return response;
   } finally {
-    fs.closeSync(lock);
-    fs.unlinkSync(lockPath);
+    release();
   }
 }

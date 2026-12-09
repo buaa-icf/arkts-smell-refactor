@@ -5,8 +5,10 @@ import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { startNativeHost } from "./deveco-native.mjs";
+import { hostDeadline, readWorkspaceReady } from "./case-timing.mjs";
 
 const skillName = "arkts-smell-refactor";
+const validationToolTimeoutMs = 20 * 60 * 1000;
 let hostInspection = Promise.resolve();
 function knownHostError(message) {
   if (/review the product agreements|deveco auth consent/i.test(message))
@@ -103,7 +105,19 @@ async function hostEnvironment(options, skillRoot, spawn) {
   return env;
 }
 
-function buildPrompt(o) {
+function buildPrompt(o, workflow) {
+  if (workflow) return [
+    "使用 DevEco 原生 skill 工具加载 arkts-smell-refactor，重构已选定的一处异味。",
+    o.baselineScan === null ?
+      "已跳过批量预检。以下流程仍会扫描当前工程，唯一匹配清单指定的异味后才开始编辑。" :
+      "批测启动预检已通过。加载 Skill 后直接执行以下批测流程，回执保留在运行目录。",
+    "以当前 shell 正确转义参数。Node 可执行文件：" + JSON.stringify(process.execPath),
+    "脚本：" + JSON.stringify(workflow),
+    "先运行脚本 start。若返回 READY，直接派发可编辑的原生 general task。子任务 prompt 必须逐字包含返回的 promptFile 和 editDirectory 完整路径。引导子任务读取该提示，仅编辑副本并尽快提交完整修改。",
+    `子任务结束后运行脚本 submit <workspaceId>。调用 Bash 工具时显式设置 timeout:${validationToolTimeoutMs}（毫秒），让完整门禁和独立评审返回结果。仅在返回 repairEligible:true 时再派发原生 general task，传入同一个 editDirectory 和本轮的 repairPromptFile，再运行 submit。`,
+    "我已授权验证通过后临时应用本会话的最终候选。submit 在达到终态时会自动收尾，PASS 后直接完成应用及原工程内容核验；收到 closed:true 后报告结果即可。批测脚本会统一回滚。",
+    "只使用紧凑回执做下一步判断。成功时报告候选、改动文件和验证方式，失败时报告回执原因。不要自行解析完整扫描 JSON、重开工作区或写原工程。",
+  ].join("\n");
   const record = JSON.parse(fs.readFileSync(o.reportFile, "utf8"))[0];
   const message = record.messages[0];
   const scan = "scan --scope " + JSON.stringify(o.project);
@@ -152,8 +166,12 @@ async function hostEvidence(eventsFile, skillRoot) {
     let event;
     try { event = JSON.parse(line); } catch { result.eventError ??= "宿主 stdout 含非 JSON 事件"; continue; }
     const part = event?.part;
-    if (event?.type === "error" && (!event.sessionID || !result.sessionId || event.sessionID === result.sessionId))
-      result.eventError ??= knownHostError(JSON.stringify(event.error ?? event.data ?? {})) || "宿主会话报告错误，详见事件日志";
+    if (event?.type === "error" && (!event.sessionID || !result.sessionId || event.sessionID === result.sessionId)) {
+      const cancelled = event.error?.name === "MessageAbortedError" && !!event.sessionID;
+      result.sessionCancelled = cancelled && (!result.eventError || result.sessionCancelled);
+      result.eventError ??= cancelled ? "当前 DevEco 会话已取消" :
+        knownHostError(JSON.stringify(event.error ?? event.data ?? {})) || "宿主会话报告错误，详见事件日志";
+    }
     if (!event?.sessionID) continue;
     result.sessionId ??= event.sessionID;
     if (event.sessionID !== result.sessionId || (part?.sessionID && part.sessionID !== result.sessionId)) continue;
@@ -197,6 +215,8 @@ function stopTree(pid) {
 }
 
 export async function runDevecoCase(o) {
+  const started = performance.now();
+  const timing = {};
   const timeoutMs = o.timeoutMs ?? 60 * 60 * 1000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2147483647)
     throw new Error("宿主会话超时必须在 1..2147483647 毫秒之间");
@@ -207,7 +227,13 @@ export async function runDevecoCase(o) {
   const dir = o.outputDirectory;
   const promptFile = path.join(dir, "host-prompt.txt"), eventsFile = path.join(dir, "host-events.jsonl"),
     stderrFile = path.join(dir, "host-stderr.log"), reportFile = path.join(dir, "host-result.json");
-  const prompt = buildPrompt(o);
+  const helper = path.join(path.dirname(o.launcher), "e2e_test_skill_ver", "case-workflow.mjs");
+  const workflow = fs.existsSync(helper) ? helper : undefined;
+  if (!workflow && o.baselineScan === null) throw new Error("当前 Skill 发行包不支持跳过批量预检，请使用含批测流程脚本的版本");
+  const workflowSpec = path.join(dir, "case-workflow.json");
+  if (workflow) fs.writeFileSync(workflowSpec, JSON.stringify({ project: o.project, testKind: o.item.testKind,
+    baselineScan: o.baselineScan, baselineIssue: o.baselineIssue, selection: o.selection, scanFiles: o.scanFiles }), { flag: "wx" });
+  const prompt = buildPrompt(o, workflow);
   fs.writeFileSync(promptFile, prompt, { flag: "wx" });
   const args = ["run", "按标准输入的任务运行 arkts-smell-refactor Skill。", "--dir", o.project, "--format", "json",
     "--title", "ArkTS Skill E2E " + o.item.ordinal];
@@ -220,15 +246,27 @@ export async function runDevecoCase(o) {
   });
   hostInspection = inspection.catch(() => {});
   const env = await inspection;
+  timing.hostSetupMs = Math.round(performance.now() - started);
+  if (workflow) {
+    env.ARKTS_BATCH_WORKFLOW_SPEC = workflowSpec;
+    // Allow the complete verification tool call to return. Sample wall time is measured separately.
+    const key = "DEVECO_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS";
+    const existing = Object.keys(env).find(name => name.toUpperCase() === key);
+    const configured = Number(existing && env[existing]);
+    if (existing && existing !== key) delete env[existing];
+    env[key] = String(Number.isSafeInteger(configured) && configured > validationToolTimeoutMs &&
+      configured <= 2147483647 ? configured : validationToolTimeoutMs);
+  } else delete env.ARKTS_BATCH_WORKFLOW_SPEC;
   o.signal?.throwIfAborted();
   let stdout, stderr, child, timer, grace, stop, native, nativeWindowPid, serverStopped = true;
-  let timedOut = false, stopped = false, killed = false, closed = false;
+  let timedOut = false, stopped = false, killed = false, closed = false, timeoutPhase;
   let evidenceFile = eventsFile;
   let code = null, signal = null, error;
   try {
     stdout = fs.openSync(eventsFile, "wx");
     stderr = fs.openSync(stderrFile, "wx");
     const command = o.command ?? "deveco";
+    const launchStarted = performance.now();
     if (o.nativeUI) {
       native = startNativeHost({ spawn, command, project: o.project, env, signal: o.signal,
         ordinal: o.item.ordinal, stderr, outputDirectory: dir });
@@ -239,8 +277,11 @@ export async function runDevecoCase(o) {
       o.signal?.throwIfAborted();
       args.push("--attach", address, "--session", native.sessionId);
     }
+    const sessionClock = process.hrtime.bigint();
     child = spawn(command, args, { cwd: o.project, env: native?.env ?? env, windowsHide: true, detached: process.platform !== "win32",
       stdio: ["pipe", stdout, stderr] });
+    timing.nativeStartupMs = Math.round(performance.now() - launchStarted);
+    const sessionStarted = performance.now();
     await new Promise(resolve => {
       let settled = false;
       const done = () => { if (!settled) { settled = true; resolve(); } };
@@ -254,13 +295,27 @@ export async function runDevecoCase(o) {
       child.once("close", (status, bySignal) => { code = status; signal = bySignal; closed = true; done(); });
       child.once("error", e => { error ??= e.message; if (!child.pid) done(); });
       child.stdin.on("error", e => { if (e.code !== "EPIPE") error ??= e.message; });
-      timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
+      const checkDeadline = () => {
+        if (closed || stopped) return;
+        const ready = workflow ? readWorkspaceReady(dir) : null;
+        const { deadline, phase } = hostDeadline(sessionClock, timeoutMs, ready);
+        const remaining = Math.ceil(Number(deadline - process.hrtime.bigint()) / 1_000_000);
+        if (remaining > 0) {
+          timer = setTimeout(checkDeadline, remaining);
+          return;
+        }
+        timeoutPhase = workflow ? phase : undefined;
+        timedOut = true;
+        stop();
+      };
+      timer = setTimeout(checkDeadline, timeoutMs);
       o.signal?.addEventListener("abort", stop, { once: true });
       // Persist the child PID before sending project information to the model.
       try { if (child.pid) o.onSpawn?.(child.pid); } catch (e) { error = e.message; stop(); }
       if (o.signal?.aborted) stop();
       child.stdin.end(stopped ? undefined : prompt, "utf8");
     });
+    timing.sessionMs = Math.round(performance.now() - sessionStarted);
     if (native && !stopped && code === 0) {
       // The attached CLI can exit while its SSE stream is still draining. Read persisted
       // parts from the same root session so completed tools and the final stop are retained.
@@ -300,6 +355,7 @@ export async function runDevecoCase(o) {
   const evidence = await hostEvidence(evidenceFile, skillRoot);
   if (native?.sessionId && evidence.sessionId !== native.sessionId) {
     evidence.incomplete = true;
+    evidence.sessionCancelled = false;
     evidence.eventError ??= "未在日志中确认原生界面附加的 DevEco 会话";
   }
   const hostFailure = evidence.incomplete && knownHostError(fs.readFileSync(stderrFile, "utf8"));
@@ -307,7 +363,8 @@ export async function runDevecoCase(o) {
     evidence.eventError || hostFailure || (code !== 0 ? "外层 DevEco 未正常退出" : evidence.incomplete ? "宿主会话缺少完整终止事件" :
       !evidence.skillLoaded ? "未确认宿主加载指定版本的 arkts-smell-refactor Skill" : undefined));
   const result = { ...evidence, code, signal, timedOut, stopped, treeStopped, reason,
-    eventsFile: evidenceFile, stderrFile, promptFile, reportFile,
+    eventsFile: evidenceFile, stderrFile, promptFile, reportFile, timing,
+    ...(timeoutPhase ? { timeoutPhase } : {}),
     ...(native ? { nativeSessionId: native.sessionId ?? null, nativeWindowPid: nativeWindowPid ?? null, cliEventsFile: eventsFile } : {}) };
   fs.writeFileSync(reportFile, JSON.stringify(result, null, 2) + "\n", { flag: "wx" });
   return result;

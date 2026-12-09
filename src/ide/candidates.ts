@@ -3,8 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Json, Config, RefactorTask, CommandResult } from "../models.js";
 import { taskFromJson } from "../models.js";
+import { batchRecoveryOwner } from "../batch_owner.js";
 import { loadDatasetTasks } from "../dataset.js";
 import { autoConfig, findHarmonyRoot, prepareTask } from "../automatic.js";
+import { readRelatedCloneRanges } from "../analysis/clone_ranges.js";
 import {
   contextFor,
   executePipeline,
@@ -136,8 +138,12 @@ export function prepareCandidate(
   copyProject(saved, stage);
   const targetRelative = relative(target, original);
   const task = taskForScannedIssue(issue, original, stage, path.join(run, "input.json"));
+  const cloneRanges = readRelatedCloneRanges(params.cloneRanges);
+  if (task.smell_type === "code-clone" && cloneRanges.length && related.length === 1)
+    task.raw = { ...task.raw, relatedCloneRanges: cloneRanges };
+  const platformVerification = !!(batchRecoveryOwner() && process.env.ARKTS_BATCH_WORKFLOW_SPEC);
   const taskDir = path.join(run, "backend"),
-    { risk } = prepareTask(task, taskDir, ctx.config.linterMode ?? "required");
+    { risk } = prepareTask(task, taskDir, ctx.config.linterMode ?? "required", platformVerification ? "platform" : "agent");
   if (instructions.trim())
     fs.appendFileSync(
       path.join(taskDir, "refactor-prompt.md"),
@@ -156,6 +162,7 @@ export function prepareCandidate(
     risk,
     runDirectory: run,
     instructions,
+    ...(platformVerification ? { platformVerification } : {}),
   };
   writeJson(path.join(run, "prepared.json"), prepared);
   return prepared;
@@ -164,6 +171,7 @@ export function pipelineConfig(
   ctx: BridgeContext,
   taskDir: string,
   mode: "execute" | "validate" = "execute",
+  baseline?: string,
 ): Config {
   const task = taskFromJson(readJson(path.join(taskDir, "task.json"))),
     config = autoConfig(
@@ -202,6 +210,7 @@ export function pipelineConfig(
       task.project_root,
       "--scanner",
       ctx.scanner,
+      ...(baseline && task.smell_type === "code-clone" ? ["--baseline-project", baseline] : []),
     ];
   return config;
 }
@@ -453,7 +462,7 @@ export async function executeCandidate(
     path.dirname(stage),
     { root: stage, files: prepared.baselineFiles },
   );
-  const result = await runner(ctx, taskDir, pipelineConfig(ctx, taskDir));
+  const result = await runner(ctx, taskDir, pipelineConfig(ctx, taskDir, "execute", path.join(preparedRun, "baseline")));
   return freezeCandidate(
     ctx,
     run,
@@ -592,7 +601,7 @@ export async function validateCandidate(
     readJson(path.join(taskDir, "refactor-changes.json"))
       .changedProductionFiles,
   );
-  const plan = pipelineConfig(ctx, taskDir, "validate");
+  const plan = pipelineConfig(ctx, taskDir, "validate", path.join(preparedRun, "baseline"));
   ctx.emit("workflow.changed", {
     status: "正在重新验证冻结候选：执行门禁与评审…",
   });
@@ -703,8 +712,15 @@ export async function validateApplied(
   );
   const changes = readJson(path.join(oldRun, "backend/refactor-changes.json"));
   writeJson(path.join(taskDir, "refactor-changes.json"), changes);
-  const task = taskFromJson(readJson(path.join(taskDir, "task.json"))),
-    plan = pipelineConfig(ctx, taskDir, "validate"),
+  const task = taskFromJson(readJson(path.join(taskDir, "task.json")));
+  let baseline: string | undefined;
+  if (task.smell_type === "code-clone") {
+    const [preparedRun, prepared] = loadRun(ctx, candidate.taskHandle, "prepared.json");
+    baseline = path.join(preparedRun, "baseline");
+    if (!same(prepared.baselineFiles, candidate.baselineFiles) || !same(snapshot(baseline), candidate.baselineFiles))
+      throw new BridgeError("CANDIDATE_CHANGED", "冻结工程基线已变化");
+  }
+  const plan = pipelineConfig(ctx, taskDir, "validate", baseline),
     started = now();
   const steps = await runAppliedGates(
     taskDir,

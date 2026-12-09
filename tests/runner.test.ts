@@ -10,9 +10,10 @@ import {
   agentErrorOutput,
 } from "../src/runner.js";
 import { taskFromJson } from "../src/models.js";
+import { buildRepairPrompt } from "../src/prompts.js";
 import type { Json } from "../src/models.js";
 import { readJson, readText, writeJson, writeText, now } from "../src/utils.js";
-import { fixture, setupTask, goodConfig, spec } from "./helpers.js";
+import { fixture, setupTask, goodConfig, spec, task } from "./helpers.js";
 
 test("构建失败分析以同轮基线证据为准，警告里提及变更文件不等于引入失败", (t) => {
   const dir = setupTask(fixture(t)),
@@ -55,6 +56,17 @@ test("构建失败分析以同轮基线证据为准，警告里提及变更文�
   const mixed = buildFailureReport(dir, task, failed, 1);
   assert.equal(mixed.repairable, true);
   assert.deepEqual(mixed.issues, newErrors);
+  writeJson(path.join(dir, "build-evidence.json"), {
+    engine: "devecocli", runId: "candidate", status: "FAIL", classification: "NEW_SOURCE_BUILD_ERRORS",
+    introducedErrors: newErrors,
+  });
+  assert.equal(buildFailureReport(dir, task, failed, 1).repairable, false);
+  writeJson(path.join(dir, "refactor-changes.json"), {
+    changedProductionFiles: [task.target.file_path], newProductionFiles: [task.target.file_path],
+  });
+  const newSource = buildFailureReport(dir, task, failed, 1);
+  assert.equal(newSource.repairable, true);
+  assert.deepEqual(newSource.issues, newErrors);
   writeJson(path.join(dir, "build-evidence.json"), {
     engine: "devecocli",
     runId: "b",
@@ -112,6 +124,70 @@ test("真实子进程完整通过，记录墙上时间", async (t) => {
   assert(r.durationSeconds > 0);
   assert.equal(r.repairAttempts, 0);
 });
+for (const scenario of ["pass", "uncertain", "build-failure", "linter-failure"] as const) {
+  test(`评审与构建、Linter 重叠并以最终门禁及评审结果定稿：${scenario}`, async (t) => {
+    const dir = setupTask(fixture(t)), config = goodConfig();
+    const marker = JSON.stringify(path.join(dir, "early-review-started"));
+    config.overlapReview = true;
+    config.maxRepairAttempts = 0;
+    const waitForReview = (exitCode: number) => spec(`const fs=require('node:fs');let polls=0;const timer=setInterval(()=>{
+      if(fs.existsSync(${marker})){clearInterval(timer);process.exit(${exitCode});}
+      if(++polls===200){clearInterval(timer);process.exit(42);}
+    },20);`);
+    config.gates!.build = waitForReview(scenario === "build-failure" ? 1 : 0);
+    config.gates!.linter = waitForReview(scenario === "linter-failure" ? 1 : 0);
+    config.reviewAgent = spec(`const fs=require('node:fs');
+      const gates=JSON.parse(fs.readFileSync('gates.json','utf8'));
+      if(gates.pending){
+        if(!gates.pending.includes('build')||!gates.pending.includes('linter')||fs.existsSync('test-results.json'))process.exit(2);
+        fs.writeFileSync(${marker},'started');
+      }
+      const verdict=gates.pending&&${scenario === "uncertain"}?'UNCERTAIN':'PASS';
+      console.log(JSON.stringify({verdict,issues:[],summary:gates.pending?'early':'full'}));`);
+    const result = await executePipeline(dir, config);
+    assert(fs.existsSync(JSON.parse(marker)));
+    const latest = result.attempts.at(-1).steps.at(-1);
+    if (scenario.endsWith("-failure")) {
+      assert.equal(result.verdict, "FAIL");
+      assert.equal(latest.status, "SKIPPED");
+      assert(!fs.existsSync(path.join(dir, "review.json")));
+    } else {
+      assert.equal(result.verdict, "PASS");
+      assert.equal(latest.name, "review-agent");
+      assert.equal(readJson(path.join(dir, "review.json")).summary, scenario === "uncertain" ? "full" : "early");
+    }
+    const finalGates = readJson(path.join(dir, "gates.json"));
+    assert.equal(finalGates.pending, undefined);
+    const gateName = scenario === "linter-failure" ? "linter" : "build";
+    assert.equal(finalGates.gates.find((gate: Json) => gate.name === gateName).status, scenario.endsWith("-failure") ? "FAIL" : "PASS");
+  });
+}
+for (const localized of [true, false]) {
+  test(`并行评审的失败需有具体改动证据才可提前返修（定位=${localized}）`, async t => {
+    const dir = setupTask(fixture(t)), config = goodConfig();
+    const current = taskFromJson(readJson(path.join(dir, "task.json")));
+    const marker = JSON.stringify(path.join(dir, "early-review-finished"));
+    writeJson(path.join(dir, "refactor-changes.json"), { changedProductionFiles: [current.target.file_path] });
+    config.overlapReview = true;
+    config.maxRepairAttempts = 0;
+    config.gates!.build = spec(`const fs=require('node:fs');let polls=0;
+      const check=setInterval(()=>{
+        if(fs.existsSync(${marker})){clearInterval(check);setTimeout(()=>process.exit(0),350);}
+        if(++polls===200)process.exit(42);
+      },20);`);
+    config.reviewAgent = spec(`const fs=require('node:fs');
+      const {pending}=JSON.parse(fs.readFileSync('gates.json','utf8'));
+      const issues=${JSON.stringify([{ severity: "blocking", category: "semantic", filePath: current.target.file_path,
+        line: localized ? 2 : undefined, reason: "Changes the return value", requiredFix: "Restore the original value" }])};
+      console.log(JSON.stringify({verdict:pending?'FAIL':'PASS',issues:pending?issues:[],summary:pending?'early':'full'}));
+      if(pending)fs.writeFileSync(${marker},'done');`);
+    const outcome = await executePipeline(dir, config);
+    assert.equal(outcome.verdict, localized ? "FAIL" : "PASS");
+    assert.equal(outcome.steps.find((step: Json) => step.name === "build").status, "PASS");
+    assert.equal(outcome.steps.find((step: Json) => step.name === "test").status, localized ? "SKIPPED" : "PASS");
+    assert.equal(readJson(path.join(dir, "review.json")).summary, localized ? "early" : "full");
+  });
+}
 test("首轮 Agent 失败时不执行后续门禁", async (t) => {
   const dir = setupTask(fixture(t)),
     c = goodConfig();
@@ -418,6 +494,30 @@ test("异味转移报告定位新增 Helper，不错误指回原样例", (t) => 
     );
   assert.equal(failure.issues[0].filePath, "entry/src/main/ets/NewMapper.ets");
   assert.equal(failure.classification, "SMELL_REMAINS_OR_MOVED");
+});
+
+test("残留克隆返修附上当前成对源码，保持字面量并拒绝越界和测试片段", t => {
+  const base = fixture(t), root = path.join(base, "app"), dir = setupTask(root);
+  const left = path.join(root, "entry/src/main/ets/Left.ets"), right = path.join(root, "entry/src/main/ets/Right.ets"),
+    outside = path.join(base, "Outside.ets"), testFile = path.join(root, "entry/src/test/Hidden.ets");
+  const current = task(root, "code-clone", "entry/src/main/ets/Left.ets", null);
+  current.rule = "@extrulesproject/code-clone-fragment-check";
+  writeText(left, "// skip\nconst text = '原报告片段';\nthis.applyLeft();\n");
+  writeText(right, "// skip\nconst text = 'right';\nthis.applyRight();\n");
+  writeText(outside, "// external-source-marker\n");
+  writeText(testFile, "// test-source-marker\n");
+  writeJson(path.join(dir, "smell-after.json"), [right, outside, testFile].map(file => ({
+    filePath: left, rule: current.rule, line: 2,
+    message: `Code Clone Type-2 (different classes): Left.ets:2-3 is similar to ${file}:2-3. (100 tokens, 2 lines)`,
+  })));
+  const failure = buildFailureReport(dir, current, { name: "smell", status: "FAIL", duration_seconds: 0 }, 1);
+  assert.equal(failure.cloneEvidence.length, 1);
+  assert.equal(failure.cloneEvidence[0].contexts.length, 2);
+  const prompt = buildRepairPrompt(current, {}, failure, 1);
+  assert.match(prompt, /本轮残留克隆的当前源码/);
+  assert.match(prompt, /const text = '原报告片段'/);
+  assert.match(prompt, /this\.applyRight\(\)/);
+  assert.doesNotMatch(prompt, /external-source-marker|test-source-marker/);
 });
 
 test("测试失败归因不能因日志含目标名就掩盖同轮无关失败", (t) => {

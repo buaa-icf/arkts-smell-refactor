@@ -65,7 +65,8 @@ export function cloneComparisonEvidence(inputs: CloneSourceInput[]): Json {
     scope: "重构前报告范围；相同行仅忽略行首尾空白。差异位置不是参数化方案，既非完整语义 diff，也不证明可移动边界或等价。编辑后按当前源码定位。" };
 }
 
-export function cloneComparisonHints(evidence: Json, relative: (file: string) => string): string[] {
+export function cloneComparisonHints(evidence: Json, relative: (file: string) => string,
+  fragmentDescription = "原报告片段"): string[] {
   const hints = [String(evidence.scope)];
   for (const pair of evidence.pairs) {
     const left = relative(pair.leftFile), right = relative(pair.rightFile);
@@ -82,7 +83,7 @@ export function cloneComparisonHints(evidence: Json, relative: (file: string) =>
     const label = `${relative(context.filePath)}:L${context.startLine}–${context.endLine}`;
     if (!context.inline) { hints.push(`${label}：${context.reason}。`); continue; }
     const source = String(context.source), fence = "`".repeat(Math.max(3, ...[...source.matchAll(/`+/g)].map(m => m[0].length + 1)));
-    hints.push(`${label} 原报告片段完整提供；仅补读缺失上下文，不把报告首尾当作可直接剪切的边界：\n${fence}\n${source}\n${fence}`);
+    hints.push(`${label} ${fragmentDescription}完整提供；仅补读缺失上下文，不把报告首尾当作可直接剪切的边界：\n${fence}\n${source}\n${fence}`);
   }
   if (evidence.omittedContexts) hints.push(`另有 ${evidence.omittedContexts} 个实例未内联，仍必须核对全部已知实例。`);
   return hints;

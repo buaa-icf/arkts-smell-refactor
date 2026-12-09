@@ -28,6 +28,35 @@ test("单台设备先服务已等待的任务，再服务后来进入队列的�
   assert.deepEqual(fs.readdirSync(lock + ".queue"), []);
 });
 
+test("Windows 设备锁交接短暂拒绝访问时保留排队位置并重试", {
+  skip: process.platform !== "win32", timeout: 10_000,
+}, async (t) => {
+  const root = fixture(t), lock = path.join(root, "device.lock");
+  const original = await acquireBatchDevice(lock, root);
+  const open = fs.openSync;
+  const order: string[] = [];
+  let rejected = 0, handedOff = false;
+  t.mock.method(fs, "openSync", (file: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+    if (file === lock && flags === "wx" && handedOff && rejected < 2) {
+      const code = rejected++ === 0 ? "EPERM" : "EACCES";
+      throw Object.assign(new Error("lock handoff"), { code });
+    }
+    return open(file, flags, mode);
+  });
+  const first = acquireBatchDevice(lock, root).then(release => { order.push("first"); return release; });
+  await delay(10);
+  const second = acquireBatchDevice(lock, root).then(release => { order.push("second"); return release; });
+  original();
+  handedOff = true;
+  const releaseFirst = await first;
+  assert.equal(rejected, 2);
+  assert.deepEqual(order, ["first"]);
+  releaseFirst();
+  (await second)();
+  assert.deepEqual(order, ["first", "second"]);
+  assert.deepEqual(fs.readdirSync(lock + ".queue"), []);
+});
+
 test("HDC 需要 connect-key 时独立标记设备选择阻塞", () => {
   assert.equal(testToolBlocker("[Fail]ExecuteCommand need connect-key")?.classification,
     "TEST_DEVICE_SELECTION_REQUIRED");

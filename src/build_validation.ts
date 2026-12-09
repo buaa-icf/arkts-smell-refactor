@@ -13,6 +13,43 @@ import {
 } from "./utils.js";
 import { changedCurrentLines } from "./workspace.js";
 
+function diagnostics(output: string, root: string) {
+  const seen = new Set<string>();
+  const items: { filePath: string; line: number; column: number; message: string }[] = [];
+  for (const match of output
+    .replace(/\x1b\[[0-9;]*m/g, "")
+    .matchAll(
+      /^(?:\d+[ \t]+)?ERROR:[ \t]*(?:\d+[ \t]+)?ArkTS Compiler Error[^\r\n]*\r?\nError Message:[ \t]*(.+?)[ \t\r\n]+At File:[ \t]*(.+?):(\d+):(\d+)[ \t]*\r?$/gim,
+    )) {
+    const file = path.resolve(root, match[2].trim());
+    const identity = JSON.stringify([file, match[1].trim(), match[3], match[4]]);
+    if (within(file, root) && isFile(file) && !seen.has(identity)) {
+      seen.add(identity);
+      items.push({
+        filePath: relative(file, root),
+        message: match[1].trim(),
+        line: +match[3],
+        column: +match[4],
+      });
+    }
+  }
+  return items;
+}
+
+/** A compiler diagnostic inside a source file added by this candidate cannot exist at that location in the baseline. */
+export function compilerErrorsInNewFiles(output: string, workspace: string, taskDir: string, manifest: Json) {
+  if (!Array.isArray(manifest.newProductionFiles) || !Array.isArray(manifest.changedProductionFiles)) return [];
+  const changed = new Set(manifest.changedProductionFiles);
+  const baseline = path.join(taskDir, "baseline-production");
+  const newFiles = new Set(manifest.newProductionFiles.flatMap((file: unknown) => {
+    if (typeof file !== "string" || !file || path.isAbsolute(file) || !changed.has(file)) return [];
+    const current = path.resolve(workspace, file), original = path.resolve(baseline, file);
+    if (!within(current, workspace) || !within(original, baseline) || fs.existsSync(original)) return [];
+    return [relative(current, workspace)];
+  }));
+  return diagnostics(output, workspace).filter(issue => newFiles.has(issue.filePath));
+}
+
 /** Compare compiler diagnostics that actually identify a source location in each build. */
 export function addedCompilerErrors(
   before: string,
@@ -21,33 +58,6 @@ export function addedCompilerErrors(
   candidate: string,
   changed: string[],
 ): Json[] {
-  function diagnostics(output: string, root: string) {
-    const seen = new Set<string>();
-    const items: {
-      filePath: string;
-      line: number;
-      column: number;
-      message: string;
-    }[] = [];
-    for (const match of output
-      .replace(/\x1b\[[0-9;]*m/g, "")
-      .matchAll(
-        /^(?:\d+[ \t]+)?ERROR:[ \t]*(?:\d+[ \t]+)?ArkTS Compiler Error[^\r\n]*\r?\nError Message:[ \t]*(.+?)[ \t\r\n]+At File:[ \t]*(.+?):(\d+):(\d+)[ \t]*\r?$/gim,
-      )) {
-      const file = path.resolve(root, match[2].trim());
-      const identity = JSON.stringify([file, match[1].trim(), match[3], match[4]]);
-      if (within(file, root) && isFile(file) && !seen.has(identity)) {
-        seen.add(identity);
-        items.push({
-          filePath: relative(file, root),
-          message: match[1].trim(),
-          line: +match[3],
-          column: +match[4],
-        });
-      }
-    }
-    return items;
-  }
   const old = diagnostics(before, baseline);
   if (!old.length) return [];
   const key = (issue: (typeof old)[number]) =>

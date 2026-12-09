@@ -167,6 +167,24 @@ export function matchingFindings(issues, selected, sourceSha256) {
   return best ? scored.filter(row => row.score === best).map(row => row.issue) : [];
 }
 
+export function liveScanMatches(scan, project, baseline, requiredFiles) {
+  return samePath(scan.scopePath, project) && Array.isArray(scan.issues) && Array.isArray(scan.scannedFiles) &&
+    !!scan.detector?.rulesSha256 &&
+    (baseline === null || (scan.scannedFiles.length === baseline?.scannedFileCount &&
+      isDeepStrictEqual(scan.detector, baseline.detector))) &&
+    requiredFiles.every(file => scan.scannedFiles.some(actual => samePath(file, actual)));
+}
+
+/** A preselected finding must be reproduced by the live detector under the same scope. */
+export function reproduceFinding(issues, baseline) {
+  const fields = ["rule", "symbol", "startLine", "endLine", "message", "sourceSha256",
+    "methodRelativeLine", "relatedTargets", "rawMessage"];
+  const matches = issues.filter(issue => issue.supported && uuid.test(issue.issueId) &&
+    samePath(issue.absolutePath, baseline.absolutePath) &&
+    fields.every(field => isDeepStrictEqual(issue[field], baseline[field])));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 function skillReceipts(state) {
   const directory = path.join(state.runs, "skill-results");
   if (!fs.existsSync(directory)) return [];
@@ -200,12 +218,10 @@ export function evaluateSession(state, selected, info, host, checkAppliedTree) {
     return checkedJson(path.join(row.dir, "response.json"));
   };
   const scans = byMethod("scan.start").filter(row => row.state === "SUCCEEDED").map(row => ({ row, result: response(row) }))
-    .filter(({ row, result }) => samePath(result.runDirectory, row.dir) && Array.isArray(result.issues) &&
-      samePath(result.scopePath, state.project) && Array.isArray(result.scannedFiles) &&
-      result.scannedFiles.length === info.baselineScan.scannedFileCount &&
-      !!info.baselineScan.detector?.rulesSha256 && isDeepStrictEqual(result.detector, info.baselineScan.detector) &&
-      selected.scanFiles.every(file => result.scannedFiles.some(p => samePath(file, p))));
-  check(scans.length, "现场扫描的工程范围、检测规则或目标文件与预检不一致");
+    .filter(({ row, result }) => samePath(result.runDirectory, row.dir) &&
+      liveScanMatches(result, state.project, info.baselineScan, selected.scanFiles));
+  check(scans.length, info.baselineScan === null ? "现场扫描缺少工程范围、检测规则或目标文件证据" :
+    "现场扫描的工程范围、检测规则或目标文件与预检不一致");
   const scansWithMatches = scans.map(({ row, result }) => ({
     id: row.id, issues: matchingFindings(result.issues, selected, info.sourceSha256),
   }));

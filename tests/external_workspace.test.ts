@@ -18,7 +18,7 @@ import type { PluginConfig } from "../src/client/config.js";
 const name = "entry/src/main/ets/Page.ets";
 const source = "export class Page {\n  work(): number { return 1; }\n  other(): number { return 9; }\n}\n";
 
-function setup(t: TestContext) {
+function setup(t: TestContext, platformVerification = false) {
   const base = fixture(t), root = path.join(base, "中文外部工程"), target = path.join(root, name);
   writeText(target, source);
   writeText(path.join(root, "build-profile.json5"), '{modules:[{name:"entry",srcPath:"entry"}]}');
@@ -37,6 +37,10 @@ function setup(t: TestContext) {
     message: "Method 'work' is too long" }] }, root)[0];
   const prepareRun = ctx.createRun("task.prepare");
   const prepared = prepareCandidate(ctx, { issue, scanScope: { scopePath: target } }, prepareRun);
+  if (platformVerification) {
+    prepared.platformVerification = true;
+    writeJson(path.join(prepareRun, "prepared.json"), prepared);
+  }
   const openRun = ctx.createRun("task.openWorkspace");
   const opened = openWorkspace(ctx, { taskHandle: prepared.taskHandle }, openRun);
   const editFile = path.join(opened.editDirectory, name);
@@ -94,6 +98,26 @@ test("external workspace exposes no tests and freezes original test identity bef
       return ["smell", "build", "test", "linter"].map(name => ({ name, status: "PASS", duration_seconds: 0 }));
     });
   assert.equal(applied.result.verdict, "PASS");
+});
+
+test("batch workspace reuses the read-only prepared stage while remaining isolated for editing and testing", async t => {
+  const f = setup(t, true);
+  const originalStage = path.join(f.prepareRun, "staging", path.basename(f.root));
+  const originalHashes = snapshot(originalStage);
+  assert.equal(fs.existsSync(path.join(f.openRun, "staging")), false);
+  assert.equal(fs.existsSync(path.join(f.opened.editDirectory, "entry/src/test")), false);
+  assert(!readText(f.opened.promptFile).includes(originalStage));
+  f.edit();
+  const response = await f.validate(async (_ctx, taskDir) => {
+    const staged = readJson(path.join(taskDir, "task.json")).project_root;
+    assert.notEqual(staged, originalStage);
+    assert.deepEqual(buildTestPlan(taskDir, staged).jobs.map((job: Json) => job.scope), ["Original"]);
+    return pass();
+  });
+  assert.equal(response.result.verdict, "PASS");
+  assert.deepEqual(snapshot(originalStage), originalHashes);
+  writeText(path.join(originalStage, "entry/src/test/Original.test.ets"), "changed");
+  await assert.rejects(f.validate(pass), code("CANDIDATE_CHANGED"));
 });
 
 test("external validation uses existing pipeline gates and reviewer without a refactor or repair process", async t => {
@@ -250,6 +274,7 @@ test("external DevEco HomeGraph cache is excluded while production changes remai
   const response = await f.validate(pass);
   assert.deepEqual(response.candidate.changes.map((change: Json) => change.relativePath), [name]);
   assert.equal(fs.existsSync(path.join(response.runDirectory, "backend/external-edits/.homegraph")), false);
+  assert.equal(fs.existsSync(path.join(response.runDirectory, "backend/external-edits/build-profile.json5")), false);
   assert.equal(fs.existsSync(path.join(f.root, ".homegraph")), false);
 });
 

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { relatedCloneRanges } from "./analysis/clone_ranges.js";
 import { BridgeClient, BridgeError } from "./client/bridge.js";
 import { loadConfig, within, type PluginConfig } from "./client/config.js";
 import { canonicalPath, productionPath, safePath } from "./client/paths.js";
@@ -253,10 +254,12 @@ export async function runSkill(
             ).replace(/^\uFEFF/, "")
           : "";
         scanScope = receipt.scanScope;
+        const cloneRanges = relatedCloneRanges(issues, issue);
         result = await request("task.prepare", {
           issue: testKind ? { ...issue, rawMessage: { ...issue.rawMessage, testKind } } : issue,
           scanScope,
           instructions,
+          ...(cloneRanges.length ? { cloneRanges } : {}),
         });
         break;
       }

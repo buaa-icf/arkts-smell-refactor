@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { batchRecoveryOwner } from "../batch_owner.js";
+import { acquireOwnedLock } from "../owned_lock.js";
 import path from "node:path";
 import type { Json } from "../models.js";
 import { hash, isFile, readJson, writeJson } from "../utils.js";
@@ -17,14 +18,11 @@ export function lockOperation(ctx: BridgeContext): () => void {
   const base = path.resolve(ctx.config.runs!);
   fs.mkdirSync(base, { recursive: true });
   const lock = safePath(base, path.join(base, ".operation.lock"));
-  let fd: number;
-  try { fd = fs.openSync(lock, "wx"); }
+  try { return acquireOwnedLock(lock, batchRecoveryOwner() ?? { pid: process.pid }); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     throw new BridgeError("WORKFLOW_BUSY", "另一个后端操作正在执行或有中断遗留锁；请先检查运行记录");
   }
-  fs.writeFileSync(fd, JSON.stringify(batchRecoveryOwner() ?? { pid: process.pid }));
-  return () => { fs.closeSync(fd); fs.unlinkSync(lock); };
 }
 
 export function assertTaskOpen(ctx: BridgeContext, taskHandle: string): void {
@@ -89,16 +87,14 @@ export function finishTask(ctx: BridgeContext, taskHandle: string): Json {
   if (prepared.taskHandle !== taskHandle || fs.lstatSync(path.join(ctx.config.runs!, taskHandle)).isSymbolicLink())
     throw new BridgeError("INVALID_INPUT", "准备记录或任务目录不匹配，未清理");
   const base = path.resolve(ctx.config.runs!), runs: { run: string; session: Json; workspace?: Json; candidate?: Json }[] = [];
-  const locks: { path: string; fd: number }[] = [];
+  const releases: (() => void)[] = [];
   const result = report();
+  const owner = batchRecoveryOwner() ?? { pid: process.pid };
   // Cooperate with client-side apply/rollback, which run outside the bridge process.
   const applyLock = safePath(base, path.join(base, ".apply.lock"));
   try {
     try {
-      const fd = fs.openSync(applyLock, "wx");
-      locks.push({ path: applyLock, fd });
-      const owner = batchRecoveryOwner();
-      if (owner) fs.writeFileSync(fd, JSON.stringify(owner));
+      releases.push(acquireOwnedLock(applyLock, owner));
     }
     catch { throw new BridgeError("WORKFLOW_BUSY", "应用或回滚事务正在执行或有遗留锁，未清理任务"); }
     for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
@@ -117,7 +113,7 @@ export function finishTask(ctx: BridgeContext, taskHandle: string): Json {
           workspace?.taskHandle !== taskHandle && candidate?.taskHandle !== taskHandle) continue;
       if (workspace) {
         const lockPath = safePath(run, path.join(run, ".validate.lock"));
-        try { locks.push({ path: lockPath, fd: fs.openSync(lockPath, "wx") }); }
+        try { releases.push(acquireOwnedLock(lockPath, owner)); }
         catch { throw new BridgeError("WORKSPACE_BUSY", "工作区正在验收或有遗留锁，未清理任务"); }
       }
       runs.push({ run, session, workspace, candidate });
@@ -157,6 +153,6 @@ export function finishTask(ctx: BridgeContext, taskHandle: string): Json {
     writeJson(path.join(preparedRun, "finish-result.json"), response);
     return response;
   } finally {
-    for (const lock of locks.reverse()) { fs.closeSync(lock.fd); fs.unlinkSync(lock.path); }
+    for (const release of releases.reverse()) release();
   }
 }

@@ -1,17 +1,19 @@
 import { inspectEnvironment, configureEnvironment } from "./ide/common.js";
+import { batchRecoveryOwner } from "./batch_owner.js";
 import type { PluginConfig } from "./client/config.js";
 import type { Environment } from "./client/types.js";
 import { agentEnvironment, resolveAgentModel } from "./agent_runtime.js";
-import { runCommand, which } from "./process.js";
+import { runCommand, which, type ProcessOutput } from "./process.js";
 import fs from "node:fs";
 import path from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import JSON5 from "json5";
 
 export interface MissingDependency {
   name: string;
   reason: string;
   action: string;
+  reasonCode?: "MODEL_CATALOG_TIMEOUT";
 }
 export interface PreflightResult {
   verdict: "PASS" | "BLOCKED";
@@ -126,6 +128,39 @@ export function hasReviewCredentials(
   return (variables[provider] ?? []).some((key) => !!env[key]?.trim());
 }
 
+/** Retry a failed local catalog read once. No model request is made. */
+export async function probeReviewModel(model: string, list: (timeoutSeconds: number) => Promise<ProcessOutput>) {
+  const found = (result: ProcessOutput) => result.code === 0 && !result.timedOut && result.output
+    .replace(/\x1b\[[0-9;]*m/g, "")
+    .split(/\r?\n/)
+    .some(line => line.trim() === model);
+  let result = await list(20);
+  if (found(result)) return { valid: true, timedOut: false };
+  await new Promise(resolve => setTimeout(resolve, 350));
+  result = await list(result.timedOut ? 35 : 20);
+  return { valid: found(result), timedOut: result.timedOut };
+}
+
+/** Give a declared batch model's local catalog query its own DevEco data store. */
+export async function usingBatchCatalogProfile<T>(model: string, env: NodeJS.ProcessEnv, batch: boolean,
+  inspect: (env: NodeJS.ProcessEnv) => Promise<T>): Promise<T> {
+  if (!batch) return inspect(env);
+  const separator = model.indexOf("/");
+  const config = JSON.parse(env.DEVECO_CONFIG_CONTENT || "{}");
+  const declared = config?.provider?.[model.slice(0, separator)]?.models?.[model.slice(separator + 1)];
+  if (separator < 1 || !declared || typeof declared !== "object" || Array.isArray(declared)) return inspect(env);
+  let profile: string;
+  try { profile = fs.mkdtempSync(path.join(tmpdir(), "deveco-catalog-")); }
+  catch { return inspect(env); }
+  try {
+    return await inspect({ ...env, XDG_DATA_HOME: path.join(profile, "data"), XDG_CACHE_HOME: path.join(profile, "cache"),
+      XDG_STATE_HOME: path.join(profile, "state") });
+  } finally {
+    try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 2 }); }
+    catch { /* A lingering catalog cache does not invalidate the probe. */ }
+  }
+}
+
 /** Local checks only. Listing configured models does not invoke a paid model request. */
 export async function inspectSkillEnvironment(
   config: PluginConfig,
@@ -187,21 +222,17 @@ export async function inspectSkillEnvironment(
           environment,
           reviewModel,
         };
-      const probe = await runCommand([deveco, "--pure", "models", provider], {
-        cwd: config.backend,
-        timeoutSeconds: 20,
-        env: { ...reviewEnv, NO_COLOR: "1" },
-      });
-      const lines = probe.output
-        .replace(/\x1b\[[0-9;]*m/g, "")
-        .split(/\r?\n/)
-        .map((s) => s.trim());
-      if (probe.code !== 0 || probe.timedOut || !lines.includes(reviewModel)) {
+      const probe = await usingBatchCatalogProfile(reviewModel, reviewEnv, !!batchRecoveryOwner(), env =>
+        probeReviewModel(reviewModel!, timeoutSeconds => runCommand([deveco, "--pure", "models", provider], {
+          cwd: config.backend, timeoutSeconds, env: { ...env, NO_COLOR: "1" },
+        })));
+      if (!probe.valid) {
         missing.push({
           name: "审查模型",
           reason: probe.timedOut
             ? "DevEco 模型配置检查超时。"
             : `DevEco 未能列出已配置模型 ${reviewModel}。`,
+          ...(probe.timedOut ? { reasonCode: "MODEL_CATALOG_TIMEOUT" as const } : {}),
           action: `使用 deveco auth login 或用户级 provider 配置启用 ${provider}，确保 deveco --pure models ${provider} 包含 ${reviewModel}；或设置 ARKTS_REVIEW_MODEL。`,
         });
       }

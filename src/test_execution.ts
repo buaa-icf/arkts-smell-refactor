@@ -32,23 +32,32 @@ function deviceQueueOwnerAlive(pid: number): boolean {
   }
 }
 
+function deviceLockSharingError(error: unknown): boolean {
+  return process.platform === "win32" &&
+    ["EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "");
+}
+
 export async function acquireBatchDevice(file: string, taskDir: string): Promise<() => void> {
   if (!path.isAbsolute(file)) throw new Error("设备锁路径必须是绝对路径");
   const queue = file + ".queue";
   fs.mkdirSync(queue, { recursive: true });
   const ticket = fs.mkdtempSync(path.join(queue, `${Date.now()}-${process.pid}-`));
-  let progressAt = Date.now(), lastActivity = "", claimed = false;
+  let progressAt = Date.now(), lastActivity = "", claimed = false, accessFailures = 0;
   try {
     for (;;) {
       const head = fs.readdirSync(queue).sort().find(name => {
         const match = /^\d{13}-(\d+)-[\w]+$/.exec(name);
         return match && deviceQueueOwnerAlive(Number(match[1]));
       });
+      let accessError: unknown;
       if (head === path.basename(ticket)) {
         let fd: number | undefined;
         try { fd = fs.openSync(file, "wx", 0o600); }
         catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+            if (!deviceLockSharingError(error)) throw error;
+            accessError = error;
+          }
         }
         if (fd !== undefined) {
           claimed = true;
@@ -57,7 +66,20 @@ export async function acquireBatchDevice(file: string, taskDir: string): Promise
           return () => fs.unlinkSync(file);
         }
       }
-      const holder = fs.statSync(file, { throwIfNoEntry: false });
+      let holder;
+      try { holder = fs.statSync(file, { throwIfNoEntry: false }); }
+      catch (error) {
+        if (!deviceLockSharingError(error)) throw error;
+        accessError ??= error;
+      }
+      // During a Windows lock handoff the previous file may still be pending deletion.
+      // Retry at the original place in the queue and retain the error if access never recovers.
+      if (accessError) {
+        if (++accessFailures >= 9) throw accessError;
+        await delay(500);
+        continue;
+      }
+      accessFailures = 0;
       const activity = `${head}:${holder?.mtimeMs}`;
       if (activity !== lastActivity) {
         progressAt = Date.now();

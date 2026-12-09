@@ -1,6 +1,7 @@
 import type { Json, RefactorTask } from "../models.js";
 import { escapeRe } from "../utils.js";
 import { braceDepths } from "./god_class.js";
+import { DEFAULT_LONG_METHOD_UI_SOFT_LINES } from "./detector_rules.js";
 import { controls, lineAt, mask, matching, splitParameters } from "./source.js";
 
 type Member = {
@@ -34,7 +35,7 @@ const countLines = (s: string) =>
     .filter((l) => l.trim() && !/^[{}]$/.test(l.trim())).length;
 
 /** Bounded lexical evidence, never an ArkTS parser or an extraction safety proof. */
-export function longMethodStructure(task: RefactorTask, source: string): Json {
+export function longMethodStructure(task: RefactorTask, source: string, includeDraft = false): Json {
   const unavailable = (reason: string) => ({ status: "unresolved", reason });
   if (!source || source.length > 500_000)
     return unavailable("源码缺失或超过 500000 字符，只使用原报告定位。");
@@ -143,10 +144,12 @@ export function longMethodStructure(task: RefactorTask, source: string): Json {
   const params = splitParameters(
     source.slice(member.argsOpen + 1, member.argsEnd),
   );
+  const parameterNames = params.flatMap((p) => /^\s*([\w$]+)\s*[?:]/.exec(p)?.[1] ?? []);
+  const declarations = [...body.matchAll(/\b(?:const|let|var|function|class|type|interface|enum)\s+([\w$]+)/g)];
   const bindings = [
     ...new Set([
-      ...params.flatMap((p) => /^\s*([\w$]+)\s*[?:]/.exec(p)?.[1] ?? []),
-      ...[...body.matchAll(/\b(?:const|let|var)\s+([\w$]+)/g)].map((m) => m[1]),
+      ...parameterNames,
+      ...declarations.map((m) => m[1]),
     ]),
   ];
   const ui =
@@ -253,7 +256,7 @@ export function longMethodStructure(task: RefactorTask, source: string): Json {
   // or a lower reported Max; prefer a coherent larger subtree over many tiny helpers.
   const candidateLimit = Math.min(
     65,
-    Number(/Max:\s*(\d+)/i.exec(task.message)?.[1] ?? 80) - 8,
+    Number(/Max:\s*(\d+)/i.exec(task.message)?.[1] ?? DEFAULT_LONG_METHOD_UI_SOFT_LINES) - 8,
   );
   for (const node of nodes
     .filter(
@@ -314,6 +317,17 @@ export function longMethodStructure(task: RefactorTask, source: string): Json {
         (m) => m !== member && calls.has(m.name) && ownerOf(m.start) === owner,
       )
     : [];
+  let draft: string | undefined;
+  let draftKind: "builder" | "guard" | undefined;
+  if (includeDraft && owner && !/\b(?:const|let|var)\s*[\[{]/.test(body)) {
+    if (ui && owner.kind === "struct" && !params.length) {
+      draft = draftBuilders(source, code, member, selected, declarations, targetCount, task.message);
+      if (draft) draftKind = "builder";
+    } else if (!ui) {
+      draft = draftTerminalGuard(source, code, member, depths, params, declarations, task.message);
+      if (draft) draftKind = "guard";
+    }
+  }
   return {
     status: "located",
     target,
@@ -355,9 +369,130 @@ export function longMethodStructure(task: RefactorTask, source: string): Json {
         signature: short(source.slice(m.start, m.open).trim(), 240),
       })),
     calledMembersTruncated: helpers.length > 6,
+    ...(draft ? { draft, draftKind } : {}),
     limitations:
       "词法预分析，只读当前文件；计数是近似值。候选只覆盖完整组件调用/子树及修饰符链，不进入回调、未知控制块或布局专属 Item；不证明可抽取或等价。绑定列表不分析作用域/别名，模板插值、动态属性及外部 @Observed/@Trace 类型关系未解析；缺少记录不证明不响应式。",
   };
+}
+
+function draftTerminalGuard(source: string, code: string, method: Member, depths: number[],
+  params: string[], declarations: RegExpMatchArray[], diagnostic: string): string | undefined {
+  const counts = /Current:\s*(\d+)(?: weighted)? lines(?: from \d+ code lines)?,\s*Max:\s*(\d+)/i.exec(diagnostic);
+  if (!counts || Number(counts[1]) <= Number(counts[2])) return;
+  if (method.name === "constructor" || /\b(?:static|async)\b/.test(code.slice(method.start, method.argsOpen))) return;
+  const typed = new Map<string, string>();
+  for (const param of params) {
+    const match = /^([A-Za-z_$][\w$]*)\??\s*:\s*([\w$.]+)(?:\s*\|\s*(?:null|undefined))*$/.exec(param.trim());
+    if (match) typed.set(match[1], match[2]);
+  }
+  if (!typed.size) return;
+  const body = code.slice(method.open + 1, method.end);
+  const methodLine = source.lastIndexOf("\n", method.start - 1) + 1;
+  const indent = source.slice(methodLine, method.start);
+  const endOfLine = source.indexOf("\n", method.end + 1);
+  if (!/^[ \t]+$/.test(indent) || source.slice(method.end + 1, endOfLine < 0 ? source.length : endOfLine).trim()) return;
+  const localNames = params.flatMap(param => /^\s*([\w$]+)\s*[?:]/.exec(param)?.[1] ?? []);
+  if (localNames.length !== params.length) return;
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  for (const guard of body.matchAll(/^[ \t]*if\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{/gm)) {
+    const name = guard[1], type = typed.get(name);
+    const open = method.open + 1 + guard.index! + guard[0].lastIndexOf("{");
+    if (!type || depths[open] !== depths[method.open] + 1) continue;
+    const end = matching(code, open);
+    if (end < 0 || end >= method.end || /^\s*else\b/.test(code.slice(end + 1, method.end))) continue;
+    const contents = code.slice(open + 1, end), tail = /\r?\n([ \t]*)return\s*;\s*$/.exec(contents);
+    if (!tail) continue;
+    const limit = open + 1 + tail.index!;
+    const statements = code.slice(open + 1, limit);
+    const moved = source.slice(open + 1, limit);
+    const literals = mask(moved, false);
+    if (!moved.startsWith(eol) || countLines(moved) < Math.max(7, Number(counts[1]) - Number(counts[2]) + 3) ||
+        /\b(?:return|break|continue|var|function)\b/.test(statements) ||
+        /\b(?:await|yield|arguments|super|eval)\b/.test(literals) ||
+        /\\\r?\n/.test(moved) || /`/.test(literals.replace(/`(?:\\[^\r\n]|[^`\\\r\n])*`/g, ""))) continue;
+    const captured = localNames.filter(param => param !== name);
+    for (const declaration of declarations) {
+      const offset = method.open + 1 + declaration.index!;
+      if (offset < open || offset > end) captured.push(declaration[1]);
+    }
+    if (captured.some(variable => new RegExp(`(?<![\\w$])${escapeRe(variable)}(?![\\w$])`).test(literals))) continue;
+    const padding = tail[1];
+    if (!padding.startsWith(indent) || padding.length <= indent.length) continue;
+    const helperIndent = indent + "  ";
+    const movedBody = moved.split(eol).map(line => line.startsWith(padding)
+      ? helperIndent + line.slice(padding.length) : line).join(eol);
+    const privatePrefix = /\bprivate\s+_[A-Za-z_$][\w$]*\s*\(/.test(code) ? "_" : "";
+    let helper = `${privatePrefix}handle${name[0].toUpperCase()}${name.slice(1)}Branch`;
+    while (new RegExp(`(?<![\\w$])${escapeRe(helper)}(?![\\w$])`).test(source)) helper += "Part";
+    const addition = `${eol}${eol}${indent}private ${helper}(${name}: ${type}): void {${movedBody}${eol}${indent}}`;
+    const replacement = `${eol}${padding}this.${helper}(${name});`;
+    return source.slice(0, open + 1) + replacement + source.slice(limit, method.end + 1) +
+      addition + source.slice(method.end + 1);
+  }
+}
+
+function terminateMovedCallbackCalls(fragment: string): string {
+  const code = mask(fragment), insertions: number[] = [];
+  // A braced callback whose only statement is a qualified call has an unambiguous
+  // statement boundary. Leave Builder calls and any larger expression alone.
+  for (const call of code.matchAll(/=>[ \t]*\{[ \t\r\n]+(?:[A-Za-z_$][\w$]*[ \t]*\.[ \t]*)+[a-z_$][\w$]*[ \t]*\(/g)) {
+    const open = call.index! + call[0].length - 1;
+    const end = matching(code, open, "(", ")");
+    if (end >= 0 && /^\s*\}/.test(code.slice(end + 1))) insertions.push(end + 1);
+  }
+  let result = fragment;
+  for (const offset of insertions.sort((a, b) => b - a))
+    result = result.slice(0, offset) + ";" + result.slice(offset);
+  return result;
+}
+
+function draftBuilders(source: string, code: string, method: Member, nodes: Node[],
+  declarations: RegExpMatchArray[], estimatedLines: number, diagnostic: string): string | undefined {
+  const counts = /Current:\s*(\d+)\s+lines,\s*Max:\s*(\d+)/i.exec(diagnostic);
+  if (!counts || Number(counts[1]) <= Number(counts[2])) return;
+  // A large UI method reports the hard limit. Once shortened it can still
+  // trigger the soft limit, which the unchanged smell gate also rejects.
+  const goal = Math.min(Number(counts[2]), DEFAULT_LONG_METHOD_UI_SOFT_LINES) - 2;
+  const lineStart = (offset: number) => source.lastIndexOf("\n", offset - 1) + 1;
+  const lineEnd = (offset: number) => {
+    const end = source.indexOf("\n", offset);
+    return end < 0 ? source.length : end;
+  };
+  const indent = source.slice(lineStart(method.start), method.start);
+  if (!/^[ \t]+$/.test(indent) || source.slice(method.end + 1, lineEnd(method.end)).trim()) return;
+  const choices = nodes.filter(node => {
+    if (source.slice(node.end + 1, lineEnd(node.end)).trim()) return false;
+    const slice = code.slice(node.start, node.end + 1);
+    if (/\b(?:super|arguments|yield)\b/.test(slice) || /`|\\\r?\n/.test(source.slice(node.start, node.end + 1))) return false;
+    return declarations.every(declaration => {
+      const offset = method.open + 1 + declaration.index!;
+      return (offset >= node.start && offset <= node.end) ||
+        !new RegExp(`\\b${escapeRe(declaration[1])}\\b`).test(slice);
+    });
+  }).sort((a, b) => b.count - a.count || a.start - b.start);
+  let remaining = Math.max(estimatedLines, Number(counts[1]));
+  const picked = [];
+  for (const node of choices) {
+    picked.push(node);
+    remaining -= node.count - 1;
+    if (remaining <= goal) break;
+  }
+  if (!picked.length || remaining > goal) return;
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  const helpers: string[] = [];
+  const changes = picked.sort((a, b) => a.start - b.start).map((node, index) => {
+    let name = `render${node.name}${index + 1}`;
+    while (new RegExp(`\\b${escapeRe(name)}\\b`).test(code)) name += "Part";
+    const padding = source.slice(lineStart(node.start), node.start);
+    const fragment = terminateMovedCallbackCalls(source.slice(lineStart(node.start), node.end + 1));
+    const text = fragment.split(/\r?\n/)
+      .map(line => line.startsWith(padding) ? indent + "  " + line.slice(padding.length) : line).join(eol);
+    helpers.push(`${indent}@Builder${eol}${indent}${name}() {${eol}${text}${eol}${indent}}`);
+    return { start: node.start, end: node.end + 1, value: `this.${name}();` };
+  });
+  let draft = source.slice(0, method.end + 1) + eol + eol + helpers.join(eol + eol) + source.slice(method.end + 1);
+  for (const change of changes.reverse()) draft = draft.slice(0, change.start) + change.value + draft.slice(change.end);
+  return draft;
 }
 
 export function longMethodStructureHints(evidence: Json): string[] {

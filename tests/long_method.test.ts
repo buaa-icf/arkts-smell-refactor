@@ -99,6 +99,22 @@ test("原始目标范围只附在初始重构输入，返修与评审不混入�
     assert.match(prompt, /不读取或遍历工作区外的 SDK/);
   }
 });
+test("声明点告警为重构 Agent 提供唯一定位的成员正文，匿名回调仍保留锚点", t => {
+  const current = task(fixture(t), "long-method", "entry/src/main/ets/Page.ets", "build");
+  current.target.range = { start_line: 4, end_line: 4, column: 3 };
+  const source = "@Component\nstruct Page {\n  unrelated() {}\n  build() {\n    Text('target-body')\n  }\n}";
+  const analysis = analyzeLongMethod(current, source);
+  assert.equal(analysis.targetContext.endLine, 6);
+  assert.equal(analysis.targetContext.locatedMember, true);
+  const prompt = buildRefactorPrompt(current, { longMethodAnalysis: analysis });
+  assert.match(prompt, /target-body/);
+  assert.doesNotMatch(prompt, /unrelated\(\) \{\}/);
+  current.target.symbol = "%AM19$build";
+  const anonymous = analyzeLongMethod(current, source);
+  assert.equal(anonymous.targetContext.endLine, 4);
+  assert.equal(anonymous.targetContext.locatedMember, false);
+  assert.match(buildRefactorPrompt(current, { longMethodAnalysis: anonymous }), /需先在编辑副本/);
+});
 test("旧 statements 计数保留原单位，缺失或过大范围不会伪造完整源码", () => {
   const current = task("/tmp", "long-method");
   current.message = "Method 'work' (Current: 189 statements, Max: 50)";

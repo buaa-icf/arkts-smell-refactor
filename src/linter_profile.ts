@@ -121,7 +121,7 @@ function generationChecks(rules: Json, conditional: boolean): string[] {
       checks.push(
         mode === "never"
           ? "semi=never：遵守省略分号配置，不机械补分号。"
-          : "semi 已启用：逐行核对新增字段、变量声明、赋值及 return 的语句结束；不要从原片段复制漏分号。显式 always/never 选项优先。",
+          : "semi 已启用：核对新增或移动的字段、声明、赋值、独立调用及 return 语句结束，包括 Builder 调用。不要从原片段复制漏分号。显式 always/never 选项优先。",
       );
     } else if (rule === "naming-convention") {
       // Interpret each selector separately: a filter or a conflicting selector
@@ -142,7 +142,7 @@ function generationChecks(rules: Json, conditional: boolean): string[] {
       });
       if (plainPrivate.length)
         checks.push(
-          "naming-convention：匹配下方 private 选择器的成员必须有前导下划线；UPPER_CASE 不豁免，例如 private static readonly STORE 应为 _STORE。仅调整本轮新增私有成员，不改公共名称；更具体选择器优先。",
+          "naming-convention：匹配下方 private 选择器的成员必须有前导下划线，UPPER_CASE 也适用。对新方法先按源码和契约确定实际可见性；没有显式 private 的方法（含 @Builder）按其匹配的非 private 或 default 规则命名。更具体选择器优先，保留原有公共名称。",
         );
     } else if (rule === "avoid-overusing-custom-component-check") {
       checks.push(

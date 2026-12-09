@@ -75,11 +75,15 @@ test("官方 CLI 成功环境跨 wrapper 捕获，测试不借用 PATH 的其他
   suite(p.source, "local");
   const oldNodeOptions = process.env.NODE_OPTIONS;
   const oldPath = process.env.PATH,
-    oldSdk = process.env.DEVECO_SDK_HOME;
+    oldSdk = process.env.DEVECO_SDK_HOME,
+    oldRecoveryToken = process.env.ARKTS_BATCH_RECOVERY_TOKEN;
+  const hvigorSettings = "hvigor/hvigor-config.json5";
+  writeJson(path.join(p.source, hvigorSettings), { execution: { daemon: true, parallel: true } });
   try {
     process.env.NODE_OPTIONS = '--no-warnings';
     process.env.PATH = "";
     process.env.DEVECO_SDK_HOME = path.join(root, "错误 SDK");
+    process.env.ARKTS_BATCH_RECOVERY_TOKEN = "11111111-2222-3333-4444-555555555555";
     assert.equal(await devecoBuildGate(p.taskDir, p.source, launcher), 0);
     const build = readJson(path.join(p.taskDir, "build-evidence.json"));
     t.after(() =>
@@ -88,6 +92,8 @@ test("官方 CLI 成功环境跨 wrapper 捕获，测试不借用 PATH 的其他
     assert.equal(build.toolchain.sdk, sdk);
     assert.equal(build.toolchain.hvigor, hvigor);
     assert.equal(build.toolchain.status, "CONFIRMED");
+    assert.deepEqual(readJson(path.join(build.workspace, hvigorSettings)).execution, { daemon: false, parallel: true });
+    assert.deepEqual(readJson(path.join(p.source, hvigorSettings)).execution, { daemon: true, parallel: true });
     assert.equal(await devecoTestGate(p.taskDir, p.source, launcher), 0);
     const actual = readJson(capture);
     assert.equal(actual.sdk, sdk);
@@ -139,6 +145,8 @@ test("官方 CLI 成功环境跨 wrapper 捕获，测试不借用 PATH 的其他
     else process.env.PATH = oldPath;
     if (oldSdk === undefined) delete process.env.DEVECO_SDK_HOME;
     else process.env.DEVECO_SDK_HOME = oldSdk;
+    if (oldRecoveryToken === undefined) delete process.env.ARKTS_BATCH_RECOVERY_TOKEN;
+    else process.env.ARKTS_BATCH_RECOVERY_TOKEN = oldRecoveryToken;
   }
 });
 

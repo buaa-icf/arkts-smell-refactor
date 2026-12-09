@@ -11,6 +11,8 @@ import type {
 } from "./models.js";
 import { taskFromJson, targetPath } from "./models.js";
 import {
+  copyFile,
+  copyTree,
   escapeRe,
   isDir,
   isFile,
@@ -30,6 +32,8 @@ import { interruptTestResults } from "./test_progress.js";
 import { buildRepairPrompt } from "./prompts.js";
 import { frozenUiFailureEvidence } from "./test_ui.js";
 import { collectReactiveEvidence } from "./reactive_evidence.js";
+import { arkUiEvidenceFile, collectArkUiEvidence } from "./arkui_evidence.js";
+import { residualCloneEvidence } from "./smell.js";
 import { completedPipeReview, finalReviewText, parseReview, formatRetryPrompt, preservesReview } from "./review_output.js";
 import {
   failedHypiumCases,
@@ -301,17 +305,26 @@ export function buildFailureReport(
         ? readJson(reviewFile)
         : {},
     cp = path.join(taskDir, "refactor-changes.json"),
-    changes: string[] = isFile(cp)
-      ? (readJson(cp).changedProductionFiles ?? [])
-      : [];
+    manifest = isFile(cp) ? readJson(cp) : {},
+    changes: string[] = manifest.changedProductionFiles ?? [];
   let issues: Json[] = review.issues ?? [],
     log =
       failed.output_file && isFile(failed.output_file)
         ? readText(failed.output_file).slice(-12000)
         : "";
+  if (stage === "ui-behavior" && isFile(path.join(taskDir, arkUiEvidenceFile))) {
+    const evidence = readJson(path.join(taskDir, arkUiEvidenceFile));
+    const issues = (evidence.issues ?? []).filter((item: Json) => item.severity === "blocking");
+    return { schemaVersion: "1.0", attempt, stage, classification: "ARKUI_BEHAVIOR_CHANGED",
+      repairable: issues.length > 0, summary: failed.reason, changedProductionFiles: changes, issues };
+  }
   if (stage === "build" && isFile(path.join(taskDir, "build-evidence.json"))) {
     const evidence = readJson(path.join(taskDir, "build-evidence.json"));
     if (evidence.engine === "devecocli") {
+      const newFiles = new Set(manifest.newProductionFiles ?? []);
+      const newSourceErrors = evidence.classification === "NEW_SOURCE_BUILD_ERRORS" &&
+        Array.isArray(evidence.introducedErrors) && evidence.introducedErrors.length > 0 &&
+        evidence.introducedErrors.every((issue: Json) => newFiles.has(issue.filePath) && changes.includes(issue.filePath));
       const additional = evidence.classification === "ADDITIONAL_BUILD_ERRORS" &&
         evidence.baseline?.status === "FAIL" && Array.isArray(evidence.introducedErrors) &&
         evidence.introducedErrors.length > 0;
@@ -319,8 +332,8 @@ export function buildFailureReport(
         typeof evidence.runId === "string" &&
         evidence.runId.length > 0 &&
         evidence.status === "FAIL" &&
-        ((evidence.classification === "INTRODUCED_BUILD_FAILURE" && evidence.baseline?.status === "PASS") || additional) &&
-        evidence.baseline?.runId === evidence.runId;
+        (newSourceErrors || (evidence.baseline?.runId === evidence.runId &&
+          ((evidence.classification === "INTRODUCED_BUILD_FAILURE" && evidence.baseline?.status === "PASS") || additional)));
       return {
         schemaVersion: "1.0",
         attempt,
@@ -329,23 +342,26 @@ export function buildFailureReport(
           ? evidence.classification
           : (evidence.classification ?? "BUILD_ATTRIBUTION_UNAVAILABLE"),
         repairable: introduced,
-        summary: additional && introduced
+        summary: newSourceErrors && introduced
+          ? "编译诊断位于本轮新增的生产源码，修复后重新运行完整构建"
+          : additional && introduced
           ? "基线构建已失败，仅修复本次补丁新增的编译诊断，修复后重新验证基线阻塞"
           : introduced
           ? "相同模块参数下：重构前基线通过，重构后失败，允许定向修复"
           : (evidence.reason ??
             "没有可证明本次引入构建失败的基线证据，不进入代码修复"),
         changedProductionFiles: changes,
-        issues: additional && introduced ? evidence.introducedErrors : [],
+        issues: (additional || newSourceErrors) && introduced ? evidence.introducedErrors : [],
         logTail: log,
         buildEvidence: evidence,
       };
     }
   }
-  if (stage === "smell" && isFile(path.join(taskDir, "smell-after.json")))
-    issues = (
-      readJson(path.join(taskDir, "smell-after.json")) as unknown as Json[]
-    ).map((i) => {
+  let cloneEvidence: Json[] = [];
+  if (stage === "smell" && isFile(path.join(taskDir, "smell-after.json"))) {
+    const findings = readJson(path.join(taskDir, "smell-after.json")) as unknown as Json[];
+    cloneEvidence = residualCloneEvidence(task, findings);
+    issues = findings.map((i) => {
       const normalized = (i.filePath ?? "").replaceAll("\\", "/"),
         r = [...changes]
           .sort((a, b) => b.length - a.length)
@@ -357,6 +373,7 @@ export function buildFailureReport(
         reason: i.message ?? "目标异味仍存在",
       };
     });
+  }
   if (stage === "linter" && isFile(path.join(taskDir, "linter-after.json")))
     issues = (
       readJson(path.join(taskDir, "linter-after.json")) as unknown as Json[]
@@ -487,6 +504,7 @@ export function buildFailureReport(
       ? "目标测试在 beforeAll 找不到测试宿主，未执行生产断言，不能归因于本次修改"
       : (review.summary ?? failed.reason ?? `${stage} 未通过`),
     changedProductionFiles: changes,
+    ...(cloneEvidence.length ? { cloneEvidence } : {}),
     ...(stage === "test" ? { testAttribution, ...(testBaseline ? {testBaseline} : {}) } : {}),
     issues,
     logTail: log,
@@ -550,6 +568,8 @@ export function buildAgentFailureReport(
   };
 }
 type Progress = (name: string, status: string) => void;
+type ReviewGatesReady = (completed: CommandResult[], pending: string[]) => (() => boolean) | void;
+const reviewFailureSkip = "独立评审已定位候选的语义变化，返修后再执行";
 export async function runGates(
   taskDir: string,
   task: RefactorTask,
@@ -559,6 +579,7 @@ export async function runGates(
   progress?: Progress,
   suffix = "",
   deadline?: number,
+  onReviewGatesReady?: ReviewGatesReady,
 ): Promise<CommandResult[]> {
   const gates = config.gates ?? {},
     ordered = [
@@ -577,8 +598,23 @@ export async function runGates(
     ],
     controller = new AbortController(),
     byName: Record<string, CommandResult> = {};
-  await Promise.all(
-    parallel.map(async (name) => {
+  const changeFile = path.join(taskDir, "refactor-changes.json");
+  if (!dry && task.smell_type === "code-clone" && isFile(changeFile)) {
+    const manifest = readJson(changeFile), reviewContext = path.join(taskDir, "review-context.json");
+    const dependencies = isFile(reviewContext) ? readJson(reviewContext).productionDependencies ?? [] : [];
+    const started = now();
+    const evidence = collectArkUiEvidence(taskDir, manifest.changedProductionFiles ?? [], dependencies);
+    writeJson(path.join(taskDir, arkUiEvidenceFile), evidence);
+    const status = evidence.blockingCount ? "FAIL" : "PASS";
+    const current = result("ui-behavior" + suffix, status, { duration_seconds: round(now() - started),
+      reason: evidence.blockingCount ? `发现 ${evidence.blockingCount} 处有前后证据的 ArkUI 行为变化` : "ArkUI 静态对照未发现可直接阻断的变化" });
+    progress?.("ArkUI 行为对照", status);
+    if (status === "FAIL") return [current, ...ordered.map(name =>
+      result(name + suffix, "SKIPPED", { reason: "ArkUI 行为对照未通过，返修后重新验收" }))];
+    ordered.unshift("ui-behavior");
+    byName["ui-behavior"] = current;
+  }
+  const running = new Map(parallel.map(name => [name, (async () => {
       if (name === "linter" && config.linterMode === "skip") {
         byName[name] = result(name + suffix, "SKIPPED", {
           reason: "按 linterMode=skip 跳过，不参与验收或返修",
@@ -607,8 +643,15 @@ export async function runGates(
       progress?.(name, current.status);
       if (!dry && ["FAIL", "BLOCKED"].includes(current.status))
         controller.abort();
-    }),
-  );
+  })()]));
+  const reviewPrerequisites = parallel.filter(name => name === "smell" || name === "contract");
+  const reviewStart = onReviewGatesReady && Promise.all(reviewPrerequisites.map(name => running.get(name))).then(() => {
+    if (controller.signal.aborted || !reviewPrerequisites.every(name => byName[name].status === "PASS")) return;
+    return onReviewGatesReady(ordered.flatMap(name => byName[name] ? [byName[name]] : []),
+      ordered.filter(name => !byName[name]));
+  });
+  await Promise.all([...running.values(), reviewStart]);
+  const reviewFailed = await reviewStart;
   let stopped = parallel.find((n) =>
     ["FAIL", "BLOCKED"].includes(byName[n].status),
   );
@@ -618,6 +661,10 @@ export async function runGates(
       byName[name] = result(name + suffix, "SKIPPED", {
         reason: `${stopped} 未通过，fail-fast 跳过`,
       });
+      continue;
+    }
+    if (reviewFailed?.()) {
+      byName[name] = result(name + suffix, "SKIPPED", { reason: reviewFailureSkip });
       continue;
     }
     if (!spec || spec.enabled === false) {
@@ -642,6 +689,50 @@ export async function runGates(
     if (!dry && current.status !== "PASS") stopped = name;
   }
   return ordered.map((n) => byName[n]);
+}
+
+async function reviewAlongsideGates(
+  taskDir: string, task: RefactorTask, spec: CommandSpec, evidence: Json,
+  name: string, signal: AbortSignal, deadline?: number,
+): Promise<{ step: CommandResult; verdict: Json } | undefined> {
+  // Give the reviewer immutable copies of its inputs and no access through this
+  // workspace to half-written build/test reports. The completed gates are joined later.
+  let dir: string | undefined;
+  try {
+    dir = fs.mkdtempSync(path.join(taskDir, "overlap-review-"));
+    for (const file of ["task.json", "review-prompt.md", "review-risk.json", "refactor-changes.json",
+      "review-diff.patch", "review-context.json", "smell-after.json", "linter-after.json", "public-contract-results.json", arkUiEvidenceFile]) {
+      const source = path.join(taskDir, file);
+      if (isFile(source) && fs.lstatSync(source).isFile()) copyFile(source, path.join(dir, file));
+    }
+    for (const folder of ["baseline-production", "current-production", "review-context-production"]) {
+      const source = path.join(taskDir, folder);
+      if (isDir(source) && fs.lstatSync(source).isDirectory()) copyTree(source, path.join(dir, folder));
+    }
+    writeJson(path.join(dir, "gates.json"), evidence);
+    const step = await runSpec(name, spec, contextFor(dir, task), dir, dir, false, signal, deadline);
+    const verdict = step.status === "PASS" && step.output_file ? extractReviewJson(step.output_file) : null;
+    if (verdict?.verdict === "PASS") return { step, verdict };
+    const manifest = path.join(dir, "refactor-changes.json");
+    if (verdict?.verdict === "FAIL" && isFile(manifest)) {
+      const changed = new Set<string>(readJson(manifest).changedProductionFiles ?? []);
+      const blocking = verdict.issues.filter((issue: Json) => issue.severity === "blocking");
+      // Pending tests cannot supply evidence to the concurrent reviewer. Use a FAIL
+      // early only when it identifies concrete changes in the frozen production diff.
+      if (blocking.length && blocking.every((issue: Json) =>
+        typeof issue.filePath === "string" && changed.has(issue.filePath.replaceAll("\\", "/")) &&
+        Number.isSafeInteger(issue.line) && issue.line > 0 &&
+        typeof issue.reason === "string" && issue.reason.trim() &&
+        typeof issue.requiredFix === "string" && issue.requiredFix.trim())) {
+        return { step: { ...step, status: "FAIL" }, verdict };
+      }
+    }
+  } catch (error) {
+    if (dir) {
+      try { writeText(path.join(dir, "overlap-error.log"), (error as Error).message); }
+      catch { /* Full review still runs after the gates. */ }
+    }
+  }
 }
 export function finalResult(
   taskId: string,
@@ -797,7 +888,14 @@ export async function executePipeline(
     terminal: CommandResult[] = [];
   const maxRepairs = Math.max(0, Math.trunc(config.maxRepairAttempts ?? 3));
   while (true) {
-    const suffix = repairs ? "-repair-" + repairs : "",
+    const suffix = repairs ? "-repair-" + repairs : "";
+    const gatesEvidence = { schemaVersion: "1.0", taskId: task.task_id, validationPolicy: policy, attempt: repairs };
+    const overlap = new AbortController();
+    let parallelReview: ReturnType<typeof reviewAlongsideGates> | undefined;
+    let earlyReview: Awaited<ReturnType<typeof reviewAlongsideGates>>;
+    const reviewer = config.reviewAgent;
+    let gates: CommandResult[];
+    try {
       gates = await runGates(
         taskDir,
         task,
@@ -807,20 +905,31 @@ export async function executePipeline(
         progress,
         suffix,
         deadline,
+        !dry && config.overlapReview && reviewer ? (completed, pending) => {
+          progress?.("并行评审 Agent", "开始");
+          parallelReview = reviewAlongsideGates(taskDir, task, reviewer, { ...gatesEvidence, gates: completed, pending },
+            "review-agent" + suffix, overlap.signal, deadline).then(review => earlyReview = review);
+          return () => earlyReview?.step.status === "FAIL";
+        } : undefined,
       );
+    } catch (error) {
+      overlap.abort();
+      await parallelReview;
+      throw error;
+    }
     results.push(...gates);
-    writeJson(path.join(taskDir, "gates.json"), {
-      schemaVersion: "1.0",
-      taskId: task.task_id,
-      validationPolicy: policy,
-      attempt: repairs,
-      gates,
-    });
     const gatesPass = gates
       .filter((s) => !(mode === "skip" && s.name === "linter" + suffix))
       .every((s) => s.status === "PASS" || (dry && s.status === "DRY_RUN"));
+    if (!gatesPass) overlap.abort();
+    const early = await parallelReview;
+    writeJson(path.join(taskDir, "gates.json"), { ...gatesEvidence, gates });
     let reviewResult: CommandResult;
-    if (gatesPass && config.reviewAgent) {
+    if (early && (gatesPass || gates.some(gate => gate.reason === reviewFailureSkip))) {
+      writeJson(path.join(taskDir, `review${suffix}.json`), early.verdict);
+      reviewResult = early.step;
+      progress?.("并行评审 Agent", early.step.status);
+    } else if (gatesPass && config.reviewAgent) {
       const spec = config.reviewAgent,
         maxRetries = dry ? 0 : Math.max(0, spec.maxEnvironmentRetries ?? 0);
       progress?.("评审 Agent", "开始");

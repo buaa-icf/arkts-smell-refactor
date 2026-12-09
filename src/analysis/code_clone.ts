@@ -8,10 +8,12 @@ import { longLiteralSegments, sharedLiteralGroups } from "./literals.js";
 import { lineAt, mask, matching, rangeText } from "./source.js";
 import { METHOD, braceDepths } from "./god_class.js";
 import { cloneReactiveEvidence, type CloneMember } from "./clone_reactivity.js";
-import { cloneUiContext, cloneEventEvidence } from "./clone_boundaries.js";
+import { cloneUiContext, cloneUiIdAttachments, cloneEventEvidence } from "./clone_boundaries.js";
 import { scopedShortLiterals } from "./short_literals.js";
-import { analyzeCrossHostClone } from "./clone_cross_host.js";
+import { analyzeCrossHostClone, type CrossHostCloneEvidence } from "./clone_cross_host.js";
 import { cloneComparisonEvidence, type CloneSourceInput } from "./clone_comparison.js";
+import { readRelatedCloneRanges } from "./clone_ranges.js";
+import { arkUiBaselineFacts } from "./arkui_behavior.js";
 const STRING_LITERAL =
   /^(?:"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|`(?:\\[\s\S]|[^`\\])*`)$/;
 const STRINGS = /(['"])(?:\\.|(?!\1)[^\\\r\n])*\1|`(?:\\.|[^`])*`/g;
@@ -22,10 +24,12 @@ const digest = (s: string) =>
  * Report ranges can end before a chained `.id()` modifier, so this is
  * preservation evidence for the file rather than an edit scope.
  */
-export function uiIdEvidence(text: string): Json[] {
+export function uiIdEvidence(text: string, includeAttachments = false): Json[] {
   const masked = mask(text),
-    evidence: Json[] = [];
-  for (const match of masked.matchAll(/\.id\s*\(/g)) {
+    evidence: Json[] = [],
+    matches = [...masked.matchAll(/\.id\s*\(/g)];
+  const attachments = includeAttachments && matches.length ? cloneUiIdAttachments(text, masked) : undefined;
+  for (const match of matches) {
     const start = match.index! + match[0].length;
     let depth = 1,
       end = start;
@@ -38,6 +42,7 @@ export function uiIdEvidence(text: string): Json[] {
     evidence.push({
       line: lineAt(text, match.index!),
       expression: text.slice(start, end - 1).trim(),
+      ...attachments?.get(match.index!),
     });
   }
   return evidence;
@@ -85,7 +90,9 @@ function instance(
     ).sort(),
     // Report ranges can end before a chained .id() modifier. Include the
     // whole file's call sites as preservation evidence, not an edit scope.
-    uiIdEvidence: resolved ? uiIdEvidence(source) : [],
+    uiIdEvidence: resolved ? uiIdEvidence(source, true) : [],
+    ...(resolved && start !== null && end !== null ? { arkUiBaseline: arkUiBaselineFacts(file, source,
+      context?.startLine ?? start, context?.endLine ?? end) } : {}),
     sensitiveLiteralEvidence: resolved ? sensitiveLiteralEvidence(source) : [],
     ...(context ? { uiContext: { node: context.name, startLine: context.startLine, endLine: context.endLine },
       shortLiteralEvidence: scopedShortLiterals(source, context.startLine, context.endLine) } : {}),
@@ -201,6 +208,28 @@ function cloneSourcePath(task: RefactorTask, file: string): string {
   if (!isFile(candidate) && task.source_project && !file.startsWith(task.source_project + "/"))
     candidate = path.resolve(task.workspace_root, task.source_project, file);
   return candidate;
+}
+
+function cloneNeighborhood(task: RefactorTask, sources: CloneSourceInput[], primary: CrossHostCloneEvidence | null) {
+  if (sources.length !== 2 || sources.some(s => !s.resolved || s.source.length > 400_000)) return [];
+  const ranges = readRelatedCloneRanges(task.raw?.relatedCloneRanges);
+  if (!ranges.length) return [];
+  const lineCounts = sources.map(s => s.source.split("\n").length);
+  const ownerKey = (h: CrossHostCloneEvidence["hosts"][number]) => `${h.filePath}:${h.host.startLine}:${h.host.endLine}`;
+  const known = new Set(primary?.hosts.map(ownerKey) ?? []);
+  return ranges.flatMap(pair => {
+    if (pair.some((range, index) => range.endLine > lineCounts[index])) return [];
+    const inputs = sources.map((s, index) => ({ ...s, ...pair[index] }));
+    const detected = analyzeCrossHostClone(inputs);
+    const owners = (detected?.hosts ?? []).filter(h => {
+      const key = ownerKey(h);
+      if (known.has(key)) return false;
+      known.add(key);
+      return true;
+    });
+    return [{ ranges: inputs.map(({ filePath, startLine, endLine }) => ({ filePath, startLine, endLine })),
+      owners: owners.map(({ filePath, host, constructors }) => ({ filePath, host, constructors })) }];
+  });
 }
 
 export function analyzeCodeClone(task: RefactorTask, source: string): Json {
@@ -344,6 +373,7 @@ export function analyzeCodeClone(task: RefactorTask, source: string): Json {
     result[0] !== "DIVERGENT_OR_STALE" ? sameHostExtraction(source, instances) : null;
   const localHints = localProfile?.hints ?? [];
   const crossHost = localProfile ? null : analyzeCrossHostClone(sources);
+  const neighborhood = sameFile ? [] : cloneNeighborhood(task, sources, crossHost);
   instances.forEach((i) => delete i._shape);
   return {
     groupId: "clone-" + digest(key).slice(0, 12),
@@ -360,6 +390,7 @@ export function analyzeCodeClone(task: RefactorTask, source: string): Json {
     ...(localProfile?.reactive ? { reactiveExtraction: localProfile.reactive } : {}),
     ...(localProfile?.events ? { eventExtraction: localProfile.events } : {}),
     ...(crossHost ? { crossHostExtraction: crossHost, originalComparison: cloneComparisonEvidence(sources) } : {}),
+    ...(neighborhood.length ? { neighborhood } : {}),
     classification: result[0],
     similarity,
     variationDimensions: dimensions,

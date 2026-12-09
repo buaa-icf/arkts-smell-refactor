@@ -30,17 +30,23 @@ export async function runProjectQueue(items, jobs, shouldStop, execute) {
   let failure;
   while (active.size || (!failure && !shouldStop() && pending.length)) {
     while (!failure && !shouldStop() && active.size < jobs) {
-      const index = pending.findIndex(({ project }) =>
-        ![...active.keys()].some(key => overlaps(key, project)));
+      const available = ({ project }) => ![...active.keys()].some(key => overlaps(key, project));
+      const instrumentActive = [...active.values()].some(({ testKind }) => testKind === "instrument-test");
+      // A mixed pair keeps one worker off the shared device whenever eligible local work is available.
+      const preferred = active.size ? pending.findIndex(item => item.item?.testKind ===
+        (instrumentActive ? "local-test" : "instrument-test") && available(item)) : -1;
+      const index = preferred < 0 ? pending.findIndex(available) : preferred;
       if (index < 0) break;
       const [item] = pending.splice(index, 1);
-      active.set(item.project, Promise.resolve().then(() => execute(item)).then(
-        () => ({ project: item.project }),
-        error => ({ project: item.project, error }),
-      ));
+      active.set(item.project, { testKind: item.item?.testKind,
+        result: Promise.resolve().then(() => execute(item)).then(
+          () => ({ project: item.project }),
+          error => ({ project: item.project, error }),
+        ),
+      });
     }
     if (!active.size) break;
-    const finished = await Promise.race(active.values());
+    const finished = await Promise.race([...active.values()].map(({ result }) => result));
     active.delete(finished.project);
     failure ??= finished.error;
   }

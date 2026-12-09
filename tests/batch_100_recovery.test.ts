@@ -5,7 +5,36 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { acquireOwnedLock } from "../src/owned_lock.js";
 import { fixture } from "./helpers.js";
+
+test("interrupting publication leaves either no lock or a complete ownership record", t => {
+  const root = fixture(t), token = randomUUID();
+  const helper = new URL("../src/owned_lock.js", import.meta.url).href;
+  for (const afterPublication of [false, true]) {
+    const lock = path.join(root, afterPublication ? ".apply.lock" : ".validate.lock");
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import fs from "node:fs";
+      import { acquireOwnedLock } from ${JSON.stringify(helper)};
+      const link = fs.linkSync;
+      fs.linkSync = (staged, destination) => {
+        if (${afterPublication}) link(staged, destination);
+        process.exit(42);
+      };
+      acquireOwnedLock(process.argv[1], { pid: process.pid, batchRecoveryToken: process.argv[2] });
+    `, lock, token], { windowsHide: true, encoding: "utf8" });
+    assert.equal(child.status, 42, child.stderr);
+    if (afterPublication) {
+      assert.deepEqual(JSON.parse(fs.readFileSync(lock, "utf8")), { pid: child.pid, batchRecoveryToken: token });
+      assert.throws(() => acquireOwnedLock(lock, { pid: process.pid }), { code: "EEXIST" });
+      assert.deepEqual(JSON.parse(fs.readFileSync(lock, "utf8")), { pid: child.pid, batchRecoveryToken: token });
+    } else {
+      assert.equal(fs.existsSync(lock), false);
+      const release = acquireOwnedLock(lock, { pid: process.pid });
+      release();
+    }
+  }
+});
 
 test("batch recovery retires only stopped, owned backend operations and preserves unknown or live locks", async t => {
   const root = fixture(t), project = path.join(root, "project"), dir = path.join(root, "output", "001");

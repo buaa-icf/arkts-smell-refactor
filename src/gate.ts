@@ -52,7 +52,7 @@ import { bundledDevecoCli } from "./deveco_cli.js";
 import { signingSource } from "./batch_workspace.js";
 import { addedLintIssues, parseDevecoLintReport } from "./linter_report.js";
 import { repairLongCallLines } from "./linter_repair.js";
-import { addedCompilerErrors, moduleBuildPlan, restoreBuildBaseline } from "./build_validation.js";
+import { addedCompilerErrors, compilerErrorsInNewFiles, moduleBuildPlan, restoreBuildBaseline } from "./build_validation.js";
 import { captureEnvironment, capturedToolchain, successfulBuildToolchain, toolchainEnvironment } from "./build_toolchain.js";
 import {
   prepareSigning,
@@ -177,16 +177,11 @@ export function validationWorkspace(taskDir: string, source: string): string {
   return workspace;
 }
 
-async function releaseBatchBuildDaemon(taskDir: string, workspace: string, toolchain: Json): Promise<void> {
-  if (!process.env.ARKTS_BATCH_RECOVERY_TOKEN || toolchain.status !== "CONFIRMED") return;
-  const result = await runCommand([toolchain.node, toolchain.hvigor, "--stop-daemon"], {
-    cwd: workspace,
-    env: toolchainEnvironment(toolchain),
-    timeoutSeconds: 15,
-  });
-  writeJson(path.join(taskDir, "build-daemon-release.json"), {
-    workspace, exitCode: result.code, stopped: result.code === 0,
-  });
+function disableValidationDaemon(workspace: string): void {
+  const file = path.join(workspace, "hvigor", "hvigor-config.json5");
+  const config = readJson5(file);
+  if (config.execution?.daemon !== false)
+    writeJson(file, { ...config, execution: { ...config.execution, daemon: false } });
 }
 
 export async function devecoBuildGate(
@@ -220,9 +215,9 @@ export async function devecoBuildGate(
     return blocked(
       "当前 DevEco Code 的官方 CLI/平台实现包缺失；使用 Node 22+ 修复该 DevEco Code 安装并包含 optional 依赖，不回退搜索 hvigorw PATH",
     );
-  let scope: Json;
+  let scope: Json, manifest: Json;
   try {
-    const manifest = isFile(path.join(taskDir, "refactor-changes.json"))
+    manifest = isFile(path.join(taskDir, "refactor-changes.json"))
       ? readJson(path.join(taskDir, "refactor-changes.json"))
       : {};
     scope = moduleBuildPlan(source, [
@@ -251,14 +246,9 @@ export async function devecoBuildGate(
     `SIGNING_PREPARATION status=${signing.report.status} required=${signingOptions.required}`,
   );
   if (!signing.ready) return blocked(signing.report.reason, { classification: "SIGNING_UNAVAILABLE" });
-  if (baselineOnly) {
-    const hvigorConfigPath = path.join(workspace, "hvigor/hvigor-config.json5");
-    const hvigorConfig = readJson5(hvigorConfigPath);
-    // Match the test runner's no-daemon execution. Each preflight builds a
-    // temporary copy and does not need an idle daemon for this workspace.
-    hvigorConfig.execution = { ...hvigorConfig.execution, daemon: false };
-    writeJson(hvigorConfigPath, hvigorConfig);
-  }
+  const withoutDaemon = baselineOnly || !!process.env.ARKTS_BATCH_RECOVERY_TOKEN;
+  // Validation copies are short-lived. Keep Hvigor inside the process tree the batch can stop.
+  if (withoutDaemon) disableValidationDaemon(workspace);
   const command = [process.execPath, cli.entry, ...scope.args];
   const captureDir = path.join(taskDir, "build-toolchain", runId);
   const buildEnv = captureEnvironment(captureDir);
@@ -272,7 +262,6 @@ export async function devecoBuildGate(
   } catch (e) {
     toolchain = { status: "UNAVAILABLE", reason: String(e) };
   }
-  await releaseBatchBuildDaemon(taskDir, workspace, toolchain);
   writeText(
     path.join(taskDir, "devecocli-build.log"),
     signing.redact(run.output),
@@ -340,6 +329,12 @@ export async function devecoBuildGate(
       taskDir,
       "build-baseline-evidence.json",
     );
+    const introducedErrors = compilerErrorsInNewFiles(output, workspace, taskDir, manifest);
+    if (introducedErrors.length) {
+      writeJson(baselineEvidenceFile, { status: "NOT_RUN", runId, reason: "编译诊断位于本轮新增源码" });
+      writeJson(evidenceFile, { ...evidence, status: "FAIL", classification: "NEW_SOURCE_BUILD_ERRORS", introducedErrors });
+      return 1;
+    }
     writeJson(evidenceFile, {
       ...evidence,
       status: "RUNNING_BASELINE",
@@ -357,16 +352,11 @@ export async function devecoBuildGate(
         });
       if (!baselineSigning.ready)
         throw new Error("基线签名环境不可用：" + baselineSigning.report.reason);
+      if (withoutDaemon) disableValidationDaemon(baselineWorkspace);
       console.log(
         "BUILD_BASELINE: 当前构建失败，正在用相同模块参数验证重构前基线",
       );
       const before = await runCommand(command, { cwd: baselineWorkspace, env: buildEnv });
-      if (process.env.ARKTS_BATCH_RECOVERY_TOKEN) {
-        let baselineToolchain: Json;
-        try { baselineToolchain = { ...capturedToolchain(captureDir, baselineWorkspace), status: "CONFIRMED" }; }
-        catch { baselineToolchain = { status: "UNAVAILABLE" }; }
-        await releaseBatchBuildDaemon(metadata, baselineWorkspace, baselineToolchain);
-      }
       const baselineLog = path.join(taskDir, `build-baseline-${runId}.log`);
       writeText(baselineLog, baselineSigning.redact(before.output));
       writeText(
@@ -562,7 +552,13 @@ export async function hvigorGate(
         if (job.kind === "instrument" && device !== await singleTestDevice(signingOptions.hdc, workspace, env))
           throw new Error("测试设备已变化，无法比较本次基线");
       } finally {
-        removeGenerated(baselineWorkspace, path.dirname(workspace));
+        try {
+          removeGenerated(baselineWorkspace, path.dirname(workspace));
+        } catch (error) {
+          // A cleanup failure cannot invalidate the frozen test artifacts or
+          // replace an error raised by the replay itself.
+          console.warn("TEST_BASELINE_CLEANUP: " + signing.redact(String(error)));
+        }
       }
     }, signing.redact);
     signing.report.verification =

@@ -15,15 +15,13 @@ function bounded(source: string, start: number, end: number): boolean {
     lineAt(source, end) - lineAt(source, start) < MAX_CONTEXT_LINES;
 }
 
-/** Smallest complete ArkUI node + modifier chain containing the reported lines.
- * Lexical navigation evidence only; it does not change the detector's range. */
-export function cloneUiContext(source: string, startLine: number | null, endLine: number | null): Region | null {
-  if (!startLine || !endLine || endLine < startLine) return null;
-  const code = mask(source), candidates: Region[] = [];
+interface Modifier { name: string; start: number; open: number; end: number }
+function* uiChains(source: string, code: string): Generator<Region & { modifiers: Modifier[] }> {
   for (const match of code.matchAll(/\b([A-Z][\w$]*)\s*\(/g)) {
     if (/[\w$.]/.test(code[match.index! - 1] ?? "")) continue;
     const open = match.index! + match[0].lastIndexOf("("), close = matching(code, open, "(", ")");
     if (close < 0) continue;
+    const modifiers: Modifier[] = [];
     let end = close, next = close + 1;
     while (/\s/.test(code[next] ?? "") && next < code.length) next++;
     if (code[next] === "{") {
@@ -32,17 +30,51 @@ export function cloneUiContext(source: string, startLine: number | null, endLine
     }
     // Include trailing .onClick/.id/... even when they extend beyond the report.
     while (end < code.length) {
-      const modifier = /^\s*\.[A-Za-z_$][\w$]*\s*\(/.exec(code.slice(end + 1));
+      const modifier = /^(\s*)\.([A-Za-z_$][\w$]*)\s*\(/.exec(code.slice(end + 1));
       if (!modifier) break;
       const callOpen = end + 1 + modifier[0].lastIndexOf("("), callEnd = matching(code, callOpen, "(", ")");
       if (callEnd < 0) { end = -1; break; }
+      modifiers.push({ name: modifier[2], start: end + 1 + modifier[1].length, open: callOpen, end: callEnd });
       end = callEnd;
     }
     if (!bounded(source, match.index!, end)) continue;
     const first = lineAt(code, match.index!), last = lineAt(code, end);
-    if (first <= startLine && endLine <= last)
-      candidates.push({ name: match[1], start: match.index!, end, startLine: first, endLine: last });
+    yield { name: match[1], start: match.index!, end, startLine: first, endLine: last, modifiers };
   }
+}
+
+/** Direct modifier-chain attachment, excluding calls inside expressions. */
+export function cloneUiIdAttachments(source: string, code: string): Map<number, { node: string; nodeLine: number }> {
+  const attachments = new Map<number, { node: string; nodeLine: number }>();
+  for (const chain of uiChains(source, code)) {
+    const prefix = code.slice(code.lastIndexOf("\n", chain.start - 1) + 1, chain.start);
+    if (prefix.trim()) continue;
+    for (const modifier of chain.modifiers)
+      if (modifier.name === "id") attachments.set(modifier.start, { node: chain.name, nodeLine: chain.startLine });
+  }
+  return attachments;
+}
+
+export function arkUiIdFacts(source: string) {
+  if (!/\.id\s*\(/.test(source)) return [];
+  const code = mask(source), chains = [...uiChains(source, code)].filter(chain =>
+    !code.slice(code.lastIndexOf("\n", chain.start - 1) + 1, chain.start).trim());
+  return chains.flatMap(chain => chain.modifiers.filter(modifier => modifier.name === "id").map(modifier => {
+    const click = chain.modifiers.find(item => item.name === "onClick");
+    const container = chains.filter(parent => parent.start < chain.start && chain.end < parent.end &&
+      (parent.name === "Button" || parent.modifiers.some(item => item.name === "onClick"))).at(-1);
+    const argument = (item: Modifier) => source.slice(item.open + 1, item.end).trim();
+    return { id: argument(modifier), line: lineAt(source, modifier.start), node: chain.name,
+      nodeLine: chain.startLine, click: click ? argument(click) : undefined, clickContainer: container?.name };
+  }));
+}
+
+/** Smallest complete ArkUI node + modifier chain containing the reported lines.
+ * Lexical navigation evidence only; it does not change the detector's range. */
+export function cloneUiContext(source: string, startLine: number | null, endLine: number | null): Region | null {
+  if (!startLine || !endLine || endLine < startLine) return null;
+  const candidates = [...uiChains(source, mask(source))]
+    .filter(chain => chain.startLine <= startLine && endLine <= chain.endLine);
   return candidates.sort((a, b) => (a.end - a.start) - (b.end - b.start))[0] ?? null;
 }
 

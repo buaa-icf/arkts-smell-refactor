@@ -10,10 +10,12 @@ With no range specified, the runner processes the entire dataset. Unsigned emula
 Maximum concurrent projects. Cases sharing a project run serially.
 .PARAMETER PreflightOnly
 Run only the three baseline checks without starting a model session.
+.PARAMETER SkipPreflight
+Skip the batch-wide baseline checks and start the Skill sessions. Each case still scans for its target and must pass normal candidate validation.
 .PARAMETER Signed
 Use normal signing instead of unsigned emulator testing.
 .PARAMETER ShowTrace
-Open a Windows console that shows live DevEco Code Skill trace and preflight progress.
+Show the overall progress window, including preflight checks and per-sample Skill results. Enabled by default on Windows. Use -ShowTrace:$false to turn it off.
 .PARAMETER NativeUI
 Open one native DevEco Code terminal per active Skill session after preflight.
 .PARAMETER OpenHarmonySdk
@@ -29,7 +31,8 @@ Optional path to the DevEco Code executable used for the outer session.
 .PARAMETER Model
 Optional model ID for the outer DevEco Code session.
 .PARAMETER TimeoutSeconds
-Maximum wall time per outer session, in seconds.
+Session watchdog allowance, in seconds, for workspace preparation and again after readiness.
+The benchmark scores refactoring against the fixed 7- or 15-minute limit.
 .EXAMPLE
 .\run_batch_100.ps1 -Dataset .\batch-100.json -ListOnly
 .EXAMPLE
@@ -50,8 +53,9 @@ param(
   [int]$EndOrdinal = 0,
   [Parameter(ParameterSetName = 'Run')][switch]$ListOnly,
   [Parameter(ParameterSetName = 'Run')][switch]$PreflightOnly,
+  [Parameter(ParameterSetName = 'Run')][switch]$SkipPreflight,
   [Parameter(ParameterSetName = 'Run')][switch]$Signed,
-  [Parameter(ParameterSetName = 'Run')][switch]$ShowTrace,
+  [Parameter(ParameterSetName = 'Run')][switch]$ShowTrace = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT),
   [Parameter(ParameterSetName = 'Run')][switch]$NativeUI,
   [Parameter(ParameterSetName = 'Run')][ValidateRange(1, 2147483647)][int]$Jobs = 1,
   [Parameter(Mandatory = $true, ParameterSetName = 'Recover')][switch]$Recover,
@@ -108,8 +112,9 @@ if ($Model) { $runnerArgs += @('--model', $Model) }
 if ($TimeoutSeconds) { $runnerArgs += @('--timeout-seconds', "$TimeoutSeconds") }
 if ($ListOnly) { $runnerArgs += '--list' }
 if ($PreflightOnly) { $runnerArgs += '--preflight-only' }
+if ($SkipPreflight) { $runnerArgs += '--skip-preflight' }
 if ($Signed) { $runnerArgs += '--signed' }
-if ($ShowTrace) { $runnerArgs += '--show-trace' }
+if ($ShowTrace -and -not $ListOnly) { $runnerArgs += '--show-trace' }
 if ($NativeUI) { $runnerArgs += '--native-ui' }
 & $node.Source @runnerArgs
 exit $LASTEXITCODE

@@ -13,6 +13,7 @@ const moduleRoot = new URL(fs.existsSync(new URL("./e2e_test_skill_ver/case-evid
   ? "./e2e_test_skill_ver/" : "../e2e_test_skill_ver/", import.meta.url);
 const { ownedRuns, recoveryFacts, evaluateSession } = await import(new URL("case-evidence.mjs", moduleRoot));
 const { runPreflight, runProjectQueue } = await import(new URL("batch-preflight.mjs", moduleRoot));
+const { readWorkspaceReady, refactorLimitMs, sampleTiming } = await import(new URL("case-timing.mjs", moduleRoot));
 const rules = new Set(["feature-envy", "long-method", "switch-statement", "code-clone-fragment"]
   .map(name => "@extrulesproject/" + name + "-check"));
 // Keep the same source/config/resource boundary as Skill's frozen project snapshot.
@@ -49,12 +50,15 @@ function writeJson(file, value) {
 }
 
 function options(argv) {
+  const switches = ["--list", "--recover", "--preflight-only", "--skip-preflight", "--signed", "--show-trace", "--native-ui"];
+  const parameters = ["--dataset", "--workspace", "--skill-dir", "--output", "--config", "--start", "--end",
+    "--deveco", "--openharmony-sdk", "--model", "--timeout-seconds", "--jobs"];
   const values = {};
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    if (!["--list", "--recover", "--dataset", "--workspace", "--skill-dir", "--output", "--config", "--start", "--end", "--deveco", "--openharmony-sdk", "--model", "--timeout-seconds", "--preflight-only", "--jobs", "--signed", "--show-trace", "--native-ui"].includes(flag)
+    if ((!switches.includes(flag) && !parameters.includes(flag))
         || Object.hasOwn(values, flag)) throw new Error("未知或重复的参数 " + flag);
-    if (["--list", "--recover", "--preflight-only", "--signed", "--show-trace", "--native-ui"].includes(flag)) values[flag] = true;
+    if (switches.includes(flag)) values[flag] = true;
     else {
       const value = argv[++i];
       if (!value || value.startsWith("--")) throw new Error(flag + " 缺少参数");
@@ -68,6 +72,8 @@ function options(argv) {
       !Number.isSafeInteger(+values["--jobs"]) || +values["--jobs"] < 1))
     throw new Error("--jobs 必须是正整数");
   if (values["--list"] && values["--preflight-only"]) throw new Error("--list 不能与 --preflight-only 同时使用");
+  if (values["--skip-preflight"] && (values["--preflight-only"] || values["--list"]))
+    throw new Error("--skip-preflight 不能与 --preflight-only 或 --list 同时使用");
   return values;
 }
 
@@ -231,7 +237,10 @@ async function invoke(state, journal, command, flags = []) {
   writeJson(journal, state);
   if (!receipt.ok || ![0, 3].includes(code)) {
     const detail = receipt.result?.missing?.map(x => [x.name, x.reason, x.action].join(" — ")).join("\n");
-    throw new Error(command + " 失败：" + (detail || receipt.error?.message || prefix));
+    const error = new Error(command + " 失败：" + (detail || receipt.error?.message || prefix));
+    if (command === "doctor" && receipt.result?.missing?.length === 1 &&
+        receipt.result.missing[0].reasonCode === "MODEL_CATALOG_TIMEOUT") error.code = "MODEL_CATALOG_TIMEOUT";
+    throw error;
   }
   const failed = (receipt.result.result?.verdict && receipt.result.result.verdict !== "PASS") ||
     receipt.result.transaction?.state === "CONFLICT";
@@ -390,7 +399,7 @@ async function recover(journal) {
 }
 
 async function runCase(selected, setup, signal) {
-  const caseStart = performance.now(), startedAt = new Date().toISOString();
+  const caseStart = process.hrtime.bigint(), startedAt = new Date().toISOString();
   const { item, project, target, repo, report } = selected;
   const dir = path.join(setup.output, String(item.ordinal).padStart(3, "0"));
   fs.mkdirSync(dir);
@@ -400,9 +409,11 @@ async function runCase(selected, setup, signal) {
     project, launcher: setup.launcher, config: setup.config, sequence: 0, batchEnv,
     includeNamedSourceModules: true, baseline: baselineSha256 };
   const info = { ordinal: item.ordinal, filePath: item.filePath, rule: item.messages[0].rule, testKind: item.testKind,
+    refactorLimitMs: refactorLimitMs(item.messages[0]),
     commitHash: item.commitHash, gitHead: repositoryHead(repo), baselineSha256: state.baseline,
     sourceSha256: fileHash(target, Buffer.allocUnsafe(65536)), project, startedAt, devecoRunDurationMs: null,
-    baselineScan: { scannedFileCount: setup.preflightScan.scannedFileCount, detector: setup.preflightScan.detector } };
+    baselineScan: setup.preflightScan === null ? null :
+      { scannedFileCount: setup.preflightScan.scannedFileCount, detector: setup.preflightScan.detector } };
   const journal = setup.journal;
   const reportFile = path.join(dir, "input.json");
   writeJson(reportFile, report);
@@ -420,7 +431,8 @@ async function runCase(selected, setup, signal) {
     try {
       host = await setup.runDevecoCase({
         project, item, target, runs: state.runs, recoveryToken: state.recoveryToken, launcher: state.launcher,
-        reportFile, baselineIssue: setup.baselineIssue,
+        reportFile, baselineIssue: setup.baselineIssue, baselineScan: info.baselineScan, scanFiles: selected.scanFiles,
+        ...(info.baselineScan === null ? { selection: { target, report, peers: selected.peers, sourceSha256: info.sourceSha256 } } : {}),
         config: state.config, batchEnv, outputDirectory: dir, signal, command: setup.command,
         timeoutMs: setup.timeoutMs, model: setup.model, nativeUI: setup.nativeUI,
         onSpawn(pid) { state.pending.pid = pid; writeJson(journal, state); },
@@ -444,8 +456,25 @@ async function runCase(selected, setup, signal) {
       const finished = row.taskHandle && path.join(state.runs, row.taskHandle, "task-lifecycle.json");
       return existsFile(cleanup) && readJson(cleanup).deferred && (!finished || !existsFile(finished) || readJson(finished).state !== "FINISHED");
     })) state.deferred = "deferred Skill cleanup";
+    if (state.deferred && host.timedOut && host.treeStopped && !signal.aborted) {
+      writeJson(journal, state);
+      // The same ownership and PID checks used by --recover apply before any
+      // interrupted record is retired. An unconfirmed process still stops the batch.
+      recoverBackendRecords(state);
+      state.deferred = null;
+    }
     writeJson(journal, state);
     if (state.deferred) throw new Error("外层会话或后端子进程尚未确认结束，请核对本条日志后运行 -Recover");
+    if (host.timedOut && host.treeStopped && !signal.aborted) {
+      info.verdict = "INCOMPLETE";
+      info.reason = host.reason || "当前 DevEco 会话超过运行时限";
+      return info;
+    }
+    if (host.sessionCancelled && host.skillLoaded && host.treeStopped && !host.stopped && !host.timedOut && !signal.aborted) {
+      info.verdict = "INCOMPLETE";
+      info.reason = host.reason || "当前 DevEco 会话已取消";
+      return info;
+    }
     if (host.code !== 0 || host.timedOut || host.stopped || host.incomplete)
       throw new Error(host.reason || "DevEco 会话未正常结束，详见宿主日志");
     try {
@@ -464,7 +493,7 @@ async function runCase(selected, setup, signal) {
     if (state.pending?.command === "deveco run" && !state.pending.pid && !state.pending.serverPid) state.pending = null;
     info.verdict = "BLOCKED";
     info.reason = err.message;
-    info.stopReason = err.message;
+    if (err.code !== "MODEL_CATALOG_TIMEOUT" || signal.aborted) info.stopReason = err.message;
   } finally {
     try {
       info.restoredSha256 = await restore(state, journal);
@@ -474,7 +503,8 @@ async function runCase(selected, setup, signal) {
       info.recoveryError = err.message;
     }
     info.completedAt = new Date().toISOString();
-    info.durationMs = Math.round(performance.now() - caseStart);
+    const completed = process.hrtime.bigint();
+    Object.assign(info, sampleTiming(info, caseStart, completed, readWorkspaceReady(dir)));
     writeJson(path.join(dir, "result.json"), info);
     if (info.rollbackVerified) retryMetadataOperation(() => fs.unlinkSync(journal));
   }
@@ -556,6 +586,7 @@ export async function runBatch(argv, testHost = {}) {
       (existsFile(settings) && readJson(settings).deveco) || "deveco";
     const model = args["--model"], timeoutMs = +args["--timeout-seconds"] * 1000 || undefined;
     const jobs = +(args["--jobs"] ?? 1), unsigned = !args["--signed"];
+    const skipPreflight = args["--skip-preflight"] === true;
     const openHarmonySdk = args["--openharmony-sdk"] && fs.realpathSync(args["--openharmony-sdk"]);
     if (openHarmonySdk && !fs.statSync(openHarmonySdk).isDirectory())
       throw new Error("OpenHarmony SDK 根路径必须为目录：" + openHarmonySdk);
@@ -565,7 +596,7 @@ export async function runBatch(argv, testHost = {}) {
       if (!sources.has(item.project)) sources.set(item.project, baseline(item.project));
     const checkSource = project => {
       const expected = sources.get(project);
-      if (baseline(project) !== expected) throw new Error("工程与批量自检基线不一致：" + project);
+      if (baseline(project) !== expected) throw new Error("工程与批测启动时的源码基线不一致：" + project);
       return expected;
     };
     const environment = project => {
@@ -585,6 +616,8 @@ export async function runBatch(argv, testHost = {}) {
       first: cases[0].ordinal, last: cases.at(-1).ordinal, skillDirectory: path.dirname(path.dirname(entry)),
       skillVersion: bundle.version ?? null, skillSourceDigest: bundle.sourceDigest ?? null, jobs, unsigned,
       nativeUI: args["--native-ui"] === true,
+      timing: { refactorStart: "workspace-ready", end: "rollback-verified", withinLimit: 0 },
+      ...(skipPreflight ? { preflight: { skipped: true, passed: null } } : {}),
       completedRange: false, stopReason: null, results };
     const save = () => writeJson(path.join(output, "summary.json"), summary);
     save();
@@ -596,28 +629,36 @@ export async function runBatch(argv, testHost = {}) {
         console.warn("无法打开 trace 窗口：" + error.message);
       }
     }
-    const preflight = await runPreflight(selected, { output, launcher: entry, config, jobs,
-      marker: preflightMarker, stopping: () => stopping, writeJson, checkSource, hashSource, environment });
-    summary.preflight = { passed: preflight.passed, stage: preflight.stage, evidence: preflight.file };
-    summary.stopReason = preflight.stopReason ?? null;
-    save();
-    if (!preflight.passed) return 3;
-    if (args["--preflight-only"]) return 0;
+    let scans;
+    if (skipPreflight) {
+      console.log("批量自检：已跳过。每条样例仍需现场扫描和完整候选验收。");
+    } else {
+      const preflight = await runPreflight(selected, { output, launcher: entry, config, jobs,
+        marker: preflightMarker, stopping: () => stopping, writeJson, checkSource, hashSource, environment });
+      summary.preflight = { passed: preflight.passed, stage: preflight.stage, evidence: preflight.file };
+      summary.stopReason = preflight.stopReason ?? null;
+      save();
+      if (!preflight.passed) return 3;
+      if (args["--preflight-only"]) return 0;
+      scans = new Map(preflight.samples.map(row => [row.ordinal, row.scan]));
+    }
     fs.mkdirSync(activeCases, { recursive: true });
     const runDevecoCase = testHost.runDevecoCase ?? (await import(new URL("deveco-host.mjs", moduleRoot))).runDevecoCase;
-    const scans = new Map(preflight.samples.map(row => [row.ordinal, row.scan]));
     await runProjectQueue(selected, jobs, () => stopping || !!summary.stopReason, async sample => {
       const journal = path.join(activeCases, String(sample.item.ordinal) + ".json");
-      const preflightScan = scans.get(sample.item.ordinal);
+      const preflightScan = skipPreflight ? null : scans.get(sample.item.ordinal);
       const result = await runCase(sample, { launcher: entry, output, config, journal, command, model, timeoutMs,
         runDevecoCase, environment, checkSource, preflightScan, nativeUI: summary.nativeUI,
-        baselineIssue: readJson(preflightScan.selection) }, controller.signal);
+        baselineIssue: skipPreflight ? undefined : readJson(preflightScan.selection) }, controller.signal);
       results.push(result);
       results.sort((a, b) => a.ordinal - b.ordinal);
+      summary.timing.withinLimit += Number(result.withinLimit);
       summary.stopReason ??= result.recoveryError || result.stopReason || (stopping ? "操作中断" : null);
       summary.completedRange = !summary.stopReason && results.length === selected.length;
       save();
-      console.log(`[${result.ordinal}] ${result.verdict} durationMs=${result.durationMs} devecoRunDurationMs=${result.devecoRunDurationMs ?? "n/a"} rollbackVerified=${result.rollbackVerified} ${result.reason || ""}`);
+      console.log(`[${result.ordinal}] ${result.verdict} refactorDurationMs=${result.refactorDurationMs ?? "n/a"} ` +
+        `refactorLimitMs=${result.refactorLimitMs} withinLimit=${result.withinLimit} ` +
+        `rollbackVerified=${result.rollbackVerified} ${result.reason || ""}`);
       if (!result.rollbackVerified) throw new Error(result.recoveryError + "。恢复日志：" + journal);
     });
     if (stopping && !summary.stopReason) { summary.stopReason = "操作中断"; save(); }

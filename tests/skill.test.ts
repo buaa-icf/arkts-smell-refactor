@@ -210,6 +210,47 @@ test("skill refuses stale imported bytes instead of reimporting the report durin
   assert.equal(fs.readFileSync(f.target, "utf8"), changed);
 });
 
+test("skill prepares same-file-pair clone evidence with distinct owners and constructor signatures", async t => {
+  const f = setup(t), peer = "entry/src/main/ets/Details.ets", distant = "entry/src/main/ets/Unrelated.ets";
+  const source = (owner: string, param: string) => [
+    `export class ${owner} {`,
+    `  constructor(${param}: string) {`,
+    `    use(${param});`,
+    "  }",
+    "}",
+    `export class ${owner}Store {`,
+    "  reset(): void {",
+    "    clear();",
+    "  }",
+    "}",
+  ].join("\n");
+  writeText(f.target, source("Page", "label"));
+  writeText(path.join(f.project, peer), source("Details", "caption"));
+  writeText(path.join(f.project, distant), source("Unrelated", "title"));
+  const clone = (filePath: string, other: string, start: number, end: number) => ({ filePath, messages: [{
+    rule: "@extrulesproject/code-clone-fragment-check",
+    message: `Code Clone Type-2 (different classes): ${path.basename(filePath)}:${start}-${end} is similar to ${other}:${start}-${end}.`,
+  }] });
+  writeJson(f.report, [clone(f.name, peer, 7, 9), clone(peer, f.name, 2, 4),
+    clone(f.name, peer, 2, 4), clone(f.name, distant, 2, 4)]);
+  const imported = await invoke(["import", "--config", f.config, "--file", f.report]);
+  assert.equal(imported.code, 0, JSON.stringify(imported.value));
+  const issue = imported.value.result.issues[0];
+  const prepared = await invoke(["prepare", "--config", f.config, "--from", imported.value.responseFile, "--issue", issue.issueId]);
+  assert.equal(prepared.code, 0, JSON.stringify(prepared.value));
+  assert.equal(prepared.value.result.issue.issueId, issue.issueId);
+  assert.equal(prepared.value.result.instructions, "");
+  const profile = prepared.value.result.risk.codeCloneAnalysis;
+  assert.deepEqual(profile.crossHostExtraction.hosts.map((h: Json) => h.host.name), ["PageStore", "DetailsStore"]);
+  assert.equal(profile.neighborhood.length, 1);
+  assert.deepEqual(profile.neighborhood[0].owners.map((h: Json) => h.constructors[0].signature),
+    ["constructor(label: string)", "constructor(caption: string)"]);
+  const prompt = fs.readFileSync(path.join(prepared.value.result.runDirectory, "backend/refactor-prompt.md"), "utf8");
+  assert.match(prompt, /Page\.ets:L2–4 ↔ entry\/src\/main\/ets\/Details\.ets:L2–4/);
+  assert.match(prompt, /原构造签名.*constructor\(caption: string\)/);
+  assert.doesNotMatch(prompt, /Unrelated/);
+});
+
 test("DevEco choice selects one finding from the original receipt, even at the same location", async t => {
   const f = setup(t);
   const record = readJson(f.report);

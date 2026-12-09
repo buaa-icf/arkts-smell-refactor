@@ -152,8 +152,8 @@ export function allowedProduction(name: string): boolean {
     (path.basename(p).toLowerCase() === "index.ets" && parts.length >= 2)
   );
 }
-export function snapshot(root: string): Record<string, string> {
-  const result: Record<string, string> = {};
+function visitProject(root: string, onDirectory: (name: string) => void, onFile: (name: string, file: string) => void): void {
+  const base = fs.realpathSync(root);
   function visit(dir: string): void {
     for (const entry of fs
       .readdirSync(dir, { withFileTypes: true })
@@ -165,12 +165,20 @@ export function snapshot(root: string): Record<string, string> {
           "PATH_OUTSIDE_ROOT",
           "候选工程不支持符号链接或 junction：" + p,
         );
-      safePath(root, p);
-      if (entry.isDirectory()) visit(p);
-      else if (entry.isFile()) result[relative(p, root)] = hash(p);
+      if (!within(p, base) || !within(fs.realpathSync(p), base))
+        throw new BridgeError("PATH_OUTSIDE_ROOT", "项目条目越界：" + p);
+      const name = relative(p, root);
+      if (entry.isDirectory()) {
+        onDirectory(name);
+        visit(p);
+      } else if (entry.isFile()) onFile(name, p);
     }
   }
   visit(root);
+}
+export function snapshot(root: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  visitProject(root, () => {}, (name, file) => { result[name] = hash(file); });
   return result;
 }
 export function same(a: unknown, b: unknown): boolean {
@@ -190,28 +198,13 @@ export function stable(value: any): string {
   );
 }
 export function copyProject(source: string, destination: string): void {
-  const files = snapshot(source);
   if (within(destination, source) || within(source, destination))
     throw new BridgeError("INVALID_INPUT", "快照来源和目标不能相互嵌套");
+  const directories: string[] = [], files: string[] = [];
+  visitProject(source, name => directories.push(name), name => files.push(name));
   fs.mkdirSync(destination, { recursive: true });
-  function copyDirectories(dir: string): void {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (ignoredProjectEntry(dir, entry, IGNORED)) continue;
-      if (entry.isDirectory()) {
-        const sourceDir = path.join(dir, entry.name);
-        fs.mkdirSync(path.join(destination, relative(sourceDir, source)), {
-          recursive: true,
-        });
-        copyDirectories(sourceDir);
-      }
-    }
-  }
-  copyDirectories(source);
-  for (const name of Object.keys(files)) {
-    const target = path.join(destination, name);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.copyFileSync(path.join(source, name), target);
-  }
+  for (const name of directories) fs.mkdirSync(path.join(destination, name), { recursive: true });
+  for (const name of files) fs.copyFileSync(path.join(source, name), path.join(destination, name));
 }
 export function discoverTools(
   config: BridgeConfig,

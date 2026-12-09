@@ -6,6 +6,8 @@ import { writeJson, writeText } from "../src/utils.js";
 import {
   hasReviewCredentials,
   inspectSkillEnvironment,
+  probeReviewModel,
+  usingBatchCatalogProfile,
 } from "../src/skill_preflight.js";
 import { loadConfig } from "../src/client/config.js";
 
@@ -119,4 +121,39 @@ test("preflight names missing tools and rejects reviewer config without leaking 
   assert.ok(result.missing.some((item) => item.name === "审查模型配置"));
   assert.ok(!JSON.stringify(result).includes("test-secret-never-print"));
   assert.equal(process.env.PATH, originalPath);
+});
+
+test("model catalog read recovers after one empty response, but requires an exact available model", async () => {
+  const model = "provider/model";
+  const calls: number[] = [];
+  const recovered = await probeReviewModel(model, async timeout => {
+    calls.push(timeout);
+    return { code: 0, output: calls.length === 1 ? "" : `\x1b[34m${model}\x1b[0m\n`, timedOut: false, cancelled: false };
+  });
+  assert.deepEqual(recovered, { valid: true, timedOut: false });
+  assert.deepEqual(calls, [20, 20]);
+  calls.length = 0;
+  const unavailable = await probeReviewModel(model, async timeout => {
+    calls.push(timeout);
+    return { code: calls.length === 1 ? null : 0, output: `${model}-different`, timedOut: calls.length === 1, cancelled: false };
+  });
+  assert.deepEqual(unavailable, { valid: false, timedOut: false });
+  assert.deepEqual(calls, [20, 35]);
+});
+
+test("only explicitly declared batch models probe an isolated data profile", async t => {
+  const base = fixture(t), model = "provider/model";
+  const env = { XDG_DATA_HOME: path.join(base, "user-data"), XDG_CONFIG_HOME: path.join(base, "user-config"),
+    DEVECO_CONFIG_CONTENT: JSON.stringify({ provider: { provider: { models: { model: { name: "Model" } } } } }) };
+  const inspect = async (scoped: NodeJS.ProcessEnv) => {
+    assert.equal(scoped.XDG_CONFIG_HOME, env.XDG_CONFIG_HOME);
+    assert.equal(scoped.DEVECO_CONFIG_CONTENT, env.DEVECO_CONFIG_CONTENT);
+    return scoped.XDG_DATA_HOME!;
+  };
+  const [left, right] = await Promise.all([usingBatchCatalogProfile(model, env, true, inspect),
+    usingBatchCatalogProfile(model, env, true, inspect)]);
+  assert.notEqual(left, right);
+  assert.notEqual(left, env.XDG_DATA_HOME);
+  assert.equal(await usingBatchCatalogProfile("provider/missing", env, true, inspect), env.XDG_DATA_HOME);
+  assert.equal(await usingBatchCatalogProfile(model, env, false, inspect), env.XDG_DATA_HOME);
 });

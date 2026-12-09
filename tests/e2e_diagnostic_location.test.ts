@@ -1,8 +1,130 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
+import { relatedCloneRanges, type CloneRangePair } from "../src/analysis/clone_ranges.js";
+import type { Issue } from "../src/client/types.js";
 
 const matcherUrl = new URL("../../tools/e2e_test_skill_ver/case-evidence.mjs", import.meta.url).href;
+
+test("提交只收尾已达终态的批测候选，只应用本工作区验收通过的候选", async () => {
+  const { validateCase } = await import(new URL("../../tools/e2e_test_skill_ver/case-workflow.mjs", import.meta.url).href);
+  const workspace = { workspaceId: "workspace", taskHandle: "task" };
+  for (const [verdict, repairEligible, expected] of [
+    ["PASS", false, ["validate-workspace", "finish", "apply", "validate-applied"]],
+    ["FAIL", true, ["validate-workspace"]],
+    ["FAIL", false, ["validate-workspace", "finish"]],
+  ] as const) {
+    const calls: string[] = [];
+    const outcome = await validateCase(workspace, async (command: string, ...args: string[]) => {
+      calls.push(command);
+      if (command === "validate-workspace") return { result: { result: { verdict }, repairEligible,
+        candidate: { taskHandle: "task", candidateId: "final-candidate", changes: [], verdict } } };
+      if (command === "finish") return { result: { warnings: [], retained: [] } };
+      if (command === "apply") {
+        assert.deepEqual(args, ["--candidate", "final-candidate", "--confirm", "final-candidate"]);
+        return { result: { transaction: { state: "APPLIED" } } };
+      }
+      return { result: { result: { verdict: "PASS", validationMode: "REUSED_CANDIDATE" } } };
+    }, true);
+    assert.deepEqual(calls, expected);
+    assert.equal(outcome.verdict, verdict);
+    assert.equal(outcome.closed, repairEligible ? undefined : true);
+  }
+});
+
+test("batch workflow dispatches only the unique live counterpart of the preflight finding", async () => {
+  const { startCase } = await import(new URL("../../tools/e2e_test_skill_ver/case-workflow.mjs", import.meta.url).href);
+  const project = path.resolve("example"), target = path.join(project, "View.ets"), peer = path.join(project, "Shared.ets");
+  const detector = { rulesSha256: "rules" };
+  const baselineIssue = { issueId: "23d3232a-faa3-4746-9a93-5ae9b7883507", supported: true, absolutePath: target,
+    sourceSha256: "source", relatedTargets: [{ filePath: peer, sourceSha256: "paired source" }] };
+  const issue = { ...baselineIssue, issueId: "98ec1ec0-84dc-48ba-9c72-feb7470b1a78" };
+  const scan = { detector, scopePath: project, scannedFiles: [target, peer], issues: [issue] };
+  const spec = { project, baselineScan: { detector, scannedFileCount: 2 }, baselineIssue, scanFiles: [target, peer], testKind: "local-test" };
+  const calls: string[][] = [];
+  const invoke = async (...args: string[]) => {
+    calls.push(args);
+    if (args[0] === "scan") return { result: scan, responseFile: "live-scan.json" };
+    if (args[0] === "prepare") return { result: { taskHandle: "task" } };
+    return { result: { workspaceId: "workspace", editDirectory: "edit", promptFile: "prompt" } };
+  };
+  assert.equal((await startCase(spec, invoke)).verdict, "READY");
+  assert.deepEqual(calls[1], ["prepare", "--from", "live-scan.json", "--issue", issue.issueId, "--test-kind", "local-test"]);
+  assert.deepEqual(calls[2], ["open-workspace", "--task", "task"]);
+  for (const issues of [[issue, { ...issue, issueId: baselineIssue.issueId }],
+    [{ ...issue, relatedTargets: [{ ...issue.relatedTargets[0], sourceSha256: "changed" }] }]]) {
+    scan.issues = issues;
+    calls.length = 0;
+    assert.equal((await startCase(spec, invoke)).verdict, "INCOMPLETE");
+    assert.deepEqual(calls, [["scan", "--scope", project]]);
+  }
+  scan.issues = [issue];
+  scan.detector = { rulesSha256: "other rules" };
+  assert.equal((await startCase(spec, invoke)).verdict, "INCOMPLETE");
+});
+
+test("without batch preflight, the live scan must uniquely match the dataset and source hash", async () => {
+  const { startCase } = await import(new URL("../../tools/e2e_test_skill_ver/case-workflow.mjs", import.meta.url).href);
+  const project = path.resolve("example"), target = path.join(project, "View.ets");
+  const rule = "@extrulesproject/long-method-check", sourceSha256 = "a".repeat(64);
+  const issue = { issueId: "98ec1ec0-84dc-48ba-9c72-feb7470b1a78", supported: true, rule, absolutePath: target,
+    sourceSha256, symbol: "run", startLine: 10, endLine: 10 };
+  const scan = { detector: { rulesSha256: "rules" }, scopePath: project, scannedFiles: [target], issues: [issue] };
+  const spec = { project, baselineScan: null, scanFiles: [target], testKind: "local-test",
+    selection: { target, sourceSha256, peers: [], report: [{ messages: [{ rule, line: 10, message: "Method 'run' is too long" }] }] } };
+  for (const [reply, ready] of [
+    [scan, true],
+    [{ ...scan, issues: [{ ...issue, sourceSha256: "b".repeat(64) }] }, false],
+    [{ ...scan, issues: [issue, { ...issue, issueId: "23d3232a-faa3-4746-9a93-5ae9b7883507" }] }, false],
+    [{ ...scan, scannedFiles: [] }, false],
+    [{ ...scan, detector: {} }, false],
+  ] as const) {
+    const calls: string[][] = [];
+    const outcome = await startCase(spec, async (...args: string[]) => {
+      calls.push(args);
+      if (args[0] === "scan") return { result: reply, responseFile: "live-scan.json" };
+      if (args[0] === "prepare") return { result: { taskHandle: "task" } };
+      return { result: { workspaceId: "workspace" } };
+    });
+    assert.equal(outcome.verdict, ready ? "READY" : "INCOMPLETE");
+    if (ready) assert.deepEqual(calls[1], ["prepare", "--from", "live-scan.json", "--issue", issue.issueId, "--test-kind", "local-test"]);
+    else assert.deepEqual(calls, [["scan", "--scope", project]]);
+  }
+});
+
+test("batch clone context keeps the selected finding and only supplies related evidence from identical source pairs", async () => {
+  const { startCase } = await import(new URL("../../tools/e2e_test_skill_ver/case-workflow.mjs", import.meta.url).href);
+  const project = path.resolve("project"), left = path.join(project, "Left.ets"), right = path.join(project, "Right.ets");
+  const primary: Issue = {
+    issueId: "23d3232a-faa3-4746-9a93-5ae9b7883507", supported: true, rule: "@extrulesproject/code-clone-fragment-check",
+    smellType: "code-clone", filePath: "Left.ets", message: "", symbol: null, rawMessage: {}, commitHash: "",
+    absolutePath: left, sourceSha256: "a".repeat(64), startLine: 10, endLine: 35,
+    relatedTargets: [{ filePath: right, sourceSha256: "b".repeat(64), startLine: 20, endLine: 45 }],
+  };
+  const reversed = { ...primary, issueId: "98ec1ec0-84dc-48ba-9c72-feb7470b1a78", filePath: "Right.ets", absolutePath: right,
+    sourceSha256: "b".repeat(64), startLine: 90, endLine: 105,
+    relatedTargets: [{ filePath: left, sourceSha256: "a".repeat(64), startLine: 55, endLine: 70 }] };
+  const detector = { rulesSha256: "rules" };
+  const scan = { detector, scopePath: project, scannedFiles: [left, right], issues: [primary, reversed,
+    { ...reversed, sourceSha256: "c".repeat(64) }, { ...reversed, absolutePath: path.join(project, "Other.ets") }] };
+  const spec = { project, baselineScan: { detector, scannedFileCount: 2 }, baselineIssue: primary, scanFiles: [left, right], testKind: "local-test" };
+  const calls: string[][] = [];
+  let captured: CloneRangePair[] = [];
+  const result = await startCase(spec, async (...args: string[]) => {
+    calls.push(args);
+    if (args[0] === "scan") return { result: scan, responseFile: "live-scan.json" };
+    if (args[0] === "prepare") {
+      const selected = scan.issues.find(issue => issue.issueId === args[4]);
+      assert.ok(selected);
+      captured = relatedCloneRanges(scan.issues, selected);
+      return { result: { taskHandle: "task" } };
+    }
+    return { result: { workspaceId: "workspace", editDirectory: "edit", promptFile: "prompt" } };
+  });
+  assert.equal(result.verdict, "READY");
+  assert.deepEqual(calls[1], ["prepare", "--from", "live-scan.json", "--issue", primary.issueId, "--test-kind", "local-test"]);
+  assert.deepEqual(captured, [[{ startLine: 55, endLine: 70 }, { startLine: 90, endLine: 105 }]]);
+});
 
 test("the official declaration point identifies the labeled method despite an updated measured length", async () => {
   const { matchingFindings } = await import(matcherUrl);

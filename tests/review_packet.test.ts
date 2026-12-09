@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { createPatch } from "diff";
 import { DEFAULT_LIMITS, PACKET_VERSION, prepareReviewPrompt } from "../src/review_packet.js";
 import { buildReviewPrompt } from "../src/prompts.js";
 import { readJson, readText, writeJson, writeText } from "../src/utils.js";
@@ -76,6 +77,42 @@ test("集中评审内联响应式参数风险，保持为证据并在修复后�
   assert.equal(readJson(path.join(dir, "reactive-extraction.json")).issues.length, 0);
   assert.doesNotMatch(readText(prompt), /reactive-extraction.json（完整）/);
 });
+
+test("评审内联小型依赖的完整内容，并保留大文件的精确读取路径", t => {
+  const dir = taskDir(fixture(t));
+  writeJson(path.join(dir, "review-context.json"), { productionDependencies: ["shared/Config.ts", "shared/Large.ts"] });
+  writeText(path.join(dir, "review-context-production/shared/Config.ts"), "export const config = { enabled: true };");
+  writeText(path.join(dir, "review-context-production/shared/Large.ts"), "x".repeat(6500));
+  const prompt = prepareReviewPrompt(dir, path.join(dir, "review-prompt.md"));
+  const deps = readJson(path.join(dir, "review-packet.json")).dependencies;
+  assert.deepEqual(deps.map((entry: { path: string; inline: boolean }) => [entry.path, entry.inline]), [
+    ["review-context-production/shared/Config.ts", true], ["review-context-production/shared/Large.ts", false],
+  ]);
+  assert.match(readText(prompt), /1: export const config = \{ enabled: true \};/);
+});
+
+test("并行评审只在完整差异与单文件快照一致时折叠重复基线", t => {
+  const root = fixture(t), file = "entry/src/main/ets/Page.ets";
+  const dir = taskDir(root, { gates: { attempt: 0, gates: [{ name: "smell", status: "PASS" }], pending: ["build", "test"] } });
+  const before = `class Page {\n${Array.from({ length: 40 }, (_, i) => `  field${i}: string = 'initial value';`).join("\n")}\n  run(): number { return 1; }\n}\n`;
+  const after = before.replace("return 1", "return 2");
+  const baseline = path.join(dir, "baseline-production", file);
+  writeText(baseline, before);
+  writeText(path.join(dir, "current-production", file), after);
+  writeText(path.join(dir, "review-diff.patch"), createPatch(file, before, after, "baseline", "current"));
+  const make = () => prepareReviewPrompt(dir, path.join(dir, "review-prompt.md"));
+  const prompt = readText(make());
+  const manifest = readJson(path.join(dir, "review-packet.json"));
+  assert.equal(manifest.changedFiles[0].before.sourceInDiff, true);
+  assert.equal(manifest.changedFiles[0].before.inline, false);
+  assert.equal(manifest.changedFiles[0].after.inline, true);
+  assert.match(prompt, /^-.*return 1;/m);
+  assert.equal(readText(baseline), before);
+  writeText(path.join(dir, "review-diff.patch"), "corrupt patch\n");
+  make();
+  assert.equal(readJson(path.join(dir, "review-packet.json")).changedFiles[0].before.inline, true);
+});
+
 test("超出上限的源码与 diff 不截断内联，改为定向补读", (t) => {
   const root = fixture(t),
     dir = taskDir(root),

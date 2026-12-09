@@ -223,6 +223,28 @@ test("本地 Harmony 包别名和循环重导出解析有限终止", (t) => {
     ),
   );
 });
+test("评审收集多行导入和重导出，并忽略注释与模板文本中的伪导入", t => {
+  const p = makeProject(fixture(t)), base = path.dirname(p.target), name = "feature/src/main/ets/Page.ets";
+  writeText(p.target, [
+    "import configuration, {",
+    "  type Options,",
+    "  run as act,",
+    "} from './Facade';",
+    "import './Register';",
+    "/* import { Hidden } from './Hidden'; */",
+    "const content = `",
+    "import Fake from './Hidden';",
+    "`;",
+  ].join("\n"));
+  writeText(path.join(base, "Facade.ts"), "export {\n  configuration as default, Options, run,\n} from './Implementation';");
+  writeText(path.join(base, "Implementation.ts"), "export const configuration = {};");
+  writeText(path.join(base, "Register.ets"), "export const marker: string = 'registered';");
+  writeText(path.join(base, "Hidden.ets"), "export class Hidden {}");
+  prepareReviewMaterials(p.taskDir, p.source, [name]);
+  assert.deepEqual(readJson(path.join(p.taskDir, "review-context.json")).productionDependencies, [
+    "feature/src/main/ets/Facade.ts", "feature/src/main/ets/Register.ets", "feature/src/main/ets/Implementation.ts",
+  ]);
+});
 test("变更行定位使用修改后代码，旧行号不能命中无关方法", (t) => {
   const root = fixture(t),
     before = path.join(root, "before"),
