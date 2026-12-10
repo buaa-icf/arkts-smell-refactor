@@ -108,6 +108,8 @@ async function hostEnvironment(options, skillRoot, spawn) {
 function buildPrompt(o, workflow) {
   if (workflow) return [
     "使用 DevEco 原生 skill 工具加载 arkts-smell-refactor，重构已选定的一处异味。",
+    o.fragmentProof ?
+      "按数据集的已核验源码片段准备指定异味。加载 Skill 后直接执行以下批测流程。" :
     o.baselineScan === null ?
       "已跳过批量预检。以下流程仍会扫描当前工程，唯一匹配清单指定的异味后才开始编辑。" :
       "批测启动预检已通过。加载 Skill 后直接执行以下批测流程，回执保留在运行目录。",
@@ -116,7 +118,7 @@ function buildPrompt(o, workflow) {
     "先运行脚本 start。若返回 READY，直接派发可编辑的原生 general task。子任务 prompt 必须逐字包含返回的 promptFile 和 editDirectory 完整路径。引导子任务读取该提示，仅编辑副本并尽快提交完整修改。",
     `子任务结束后运行脚本 submit <workspaceId>。调用 Bash 工具时显式设置 timeout:${validationToolTimeoutMs}（毫秒），让完整门禁和独立评审返回结果。仅在返回 repairEligible:true 时再派发原生 general task，传入同一个 editDirectory 和本轮的 repairPromptFile，再运行 submit。`,
     "我已授权验证通过后临时应用本会话的最终候选。submit 在达到终态时会自动收尾，PASS 后直接完成应用及原工程内容核验；收到 closed:true 后报告结果即可。批测脚本会统一回滚。",
-    "只使用紧凑回执做下一步判断。成功时报告候选、改动文件和验证方式，失败时报告回执原因。不要自行解析完整扫描 JSON、重开工作区或写原工程。",
+    "根据紧凑回执推进，沿用返回的编辑副本和工作区 ID。成功时报告候选、改动文件和验证方式，失败时报告回执原因。业务源码由验收通过后的应用事务写入。",
   ].join("\n");
   const record = JSON.parse(fs.readFileSync(o.reportFile, "utf8"))[0];
   const message = record.messages[0];
@@ -229,9 +231,10 @@ export async function runDevecoCase(o) {
     stderrFile = path.join(dir, "host-stderr.log"), reportFile = path.join(dir, "host-result.json");
   const helper = path.join(path.dirname(o.launcher), "e2e_test_skill_ver", "case-workflow.mjs");
   const workflow = fs.existsSync(helper) ? helper : undefined;
-  if (!workflow && o.baselineScan === null) throw new Error("当前 Skill 发行包不支持跳过批量预检，请使用含批测流程脚本的版本");
+  if (!workflow && (o.fragmentProof || o.baselineScan === null)) throw new Error("当前 Skill 发行包缺少批测流程脚本");
   const workflowSpec = path.join(dir, "case-workflow.json");
   if (workflow) fs.writeFileSync(workflowSpec, JSON.stringify({ project: o.project, testKind: o.item.testKind,
+    reportFile: o.reportFile, fragmentProof: o.fragmentProof,
     baselineScan: o.baselineScan, baselineIssue: o.baselineIssue, selection: o.selection, scanFiles: o.scanFiles }), { flag: "wx" });
   const prompt = buildPrompt(o, workflow);
   fs.writeFileSync(promptFile, prompt, { flag: "wx" });

@@ -11,7 +11,7 @@ Maximum concurrent projects. Cases sharing a project run serially.
 .PARAMETER PreflightOnly
 Run only the three baseline checks without starting a model session.
 .PARAMETER SkipPreflight
-Skip the batch-wide baseline checks and start the Skill sessions. Each case still scans for its target and must pass normal candidate validation.
+Skip the batch-wide baseline checks and start the Skill sessions. Each case still verifies its fixed source fragments and must pass normal candidate validation.
 .PARAMETER Signed
 Use normal signing instead of unsigned emulator testing.
 .PARAMETER ShowTrace

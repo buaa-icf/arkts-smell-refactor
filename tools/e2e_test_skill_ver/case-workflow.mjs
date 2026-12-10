@@ -3,10 +3,19 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { liveScanMatches, matchingFindings, ownedRuns, reproduceFinding } from "./case-evidence.mjs";
 import { recordWorkspaceReady } from "./case-timing.mjs";
+import { matchesFragmentIssue, verifyFragmentImport } from "./source-fragments.mjs";
 
 const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
 
 export async function startCase(spec, invoke) {
+  if (spec.fragmentProof) {
+    const message = verifyFragmentImport(spec.reportFile, spec.fragmentProof, spec.project);
+    const imported = await invoke("import", "--file", spec.reportFile);
+    const issues = imported.result.issues;
+    if (!Array.isArray(issues) || issues.length !== 1 || !matchesFragmentIssue(issues[0], message, spec.fragmentProof))
+      throw new Error("导入的异味与已核验源码片段不一致");
+    return openCase(spec, invoke, imported.responseFile, issues[0]);
+  }
   const scan = await invoke("scan", "--scope", spec.project);
   const skipped = spec.baselineScan === null;
   if (!liveScanMatches(scan.result, spec.project, spec.baselineScan, spec.scanFiles))
@@ -20,7 +29,11 @@ export async function startCase(spec, invoke) {
   if (!issue)
     return { verdict: "INCOMPLETE", stop: true, reason: skipped ? "现场扫描未唯一复现清单指定的异味" :
       "现场扫描未唯一复现预检选定的异味" };
-  const { taskHandle } = (await invoke("prepare", "--from", scan.responseFile,
+  return openCase(spec, invoke, scan.responseFile, issue);
+}
+
+async function openCase(spec, invoke, responseFile, issue) {
+  const { taskHandle } = (await invoke("prepare", "--from", responseFile,
     "--issue", issue.issueId, "--test-kind", spec.testKind)).result;
   try {
     const { workspaceId, editDirectory, promptFile, draftFile } = (await invoke("open-workspace", "--task", taskHandle)).result;
@@ -111,6 +124,10 @@ async function run(command, workspaceId) {
   }
 
   if (command === "start" && !workspaceId) {
+    if (spec.fragmentProof && (typeof spec.reportFile !== "string" ||
+        path.relative(path.join(dir, "input.json"), spec.reportFile) !== "" ||
+        !fs.lstatSync(spec.reportFile).isFile()))
+      throw new Error("批测标注文件不属于当前样例");
     const outcome = await startCase(spec, invoke);
     if (outcome.verdict === "READY") recordWorkspaceReady(dir, outcome.workspaceId);
     return outcome;

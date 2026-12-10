@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -182,7 +183,6 @@ test("PowerShell opens the Windows progress window by default with an explicit o
 const fakeLauncher = String.raw`
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
 const [command, ...args] = process.argv.slice(2);
 const flag = key => args[args.indexOf("--" + key) + 1];
 const config = JSON.parse(fs.readFileSync(flag("config"), "utf8"));
@@ -203,25 +203,18 @@ if (command === "doctor") {
   await new Promise(resolve => setTimeout(resolve, 85));
   for (const sample of spec.samples) {
     const dir = path.join(process.cwd(), String(sample.ordinal).padStart(3, "0"));
-    if (stage === "scan") {
-      const target = sample.scanFiles[0];
-      const hit = { supported: true, issueId: "ca5c0000-1111-2222-3333-444444444444",
-        absolutePath: target, sourceSha256: createHash("sha256").update(fs.readFileSync(target)).digest("hex"),
-        rule: "@extrulesproject/long-method-check", symbol: "run", startLine: 1, endLine: 1 };
-      write(path.join(dir, "scan-result.json"), { scannedFiles: sample.scanFiles,
-        issues: config.failureOrdinal === sample.ordinal && config.failureStage === "scan" ? [] : [hit] });
-    } else if (stage === "build") {
+    if (stage === "build") {
       fs.mkdirSync(path.join(process.cwd(), "build"), { recursive: true });
       write(path.join(process.cwd(), "build", "build-evidence.json"),
         config.failureOrdinal === sample.ordinal && config.failureStage === "build"
           ? { status: "FAIL", reason: "fixture compiler failure" } : { status: "PASS", completionEvidence: true });
       if (config.failureOrdinal === sample.ordinal && config.failureStage === "build") process.exitCode = 1;
       break;
-    } else {
+    } else if (stage === "test") {
       const failed = config.failureOrdinal === sample.ordinal && config.failureStage === "test";
       write(path.join(dir, "test-results.json"), failed ? { status: "PASS", jobs: [] }
         : { status: "PASS", jobs: [{ status: "PASS" }] });
-    }
+    } else throw new Error("The original smell check must not launch a detector");
   }
   append({ ...event, action: "end" });
 } else throw new Error("Unexpected command " + command);
@@ -241,9 +234,13 @@ function fixture(t: TestContext, options: Record<string, unknown> = {}) {
     fs.writeFileSync(path.join(project, "Sample.ets"), "function run() {}\n");
   }
   const dataset = path.join(dir, "samples.json");
+  const code = "function run() {}";
+  const digest = createHash("sha256").update(code).digest("hex");
   fs.writeFileSync(dataset, JSON.stringify({ workspaceRoot: "workspace",
-    samples: ["Alpha", "Alpha", "Beta"].map(name => ({ filePath: `repo/${name}/Sample.ets`, sourceProject: "repo",
-      testKind: "local-test", messages: [{ line: 1, message: "Method 'run' is too long", rule: "@extrulesproject/long-method-check" }] })) }));
+    samples: ["Alpha", "Alpha", "Beta"].map((name, i) => ({ filePath: `repo/${name}/Sample.ets`, sourceProject: "repo",
+      testKind: "local-test", messages: [{ line: 1, message: "Method 'run' is too long", rule: "@extrulesproject/long-method-check" }],
+      sourceFragments: [{ start: 1, end: 1, anchorLine: 1, anchor: code,
+        digest: options.failureStage === "scan" && options.failureOrdinal === i + 1 ? "0".repeat(64) : digest }] })) }));
   const skill = path.join(dir, "skill"), config = path.join(dir, "config.json"), output = path.join(dir, "out");
   fs.mkdirSync(path.join(skill, "scripts"), { recursive: true });
   fs.writeFileSync(path.join(skill, "scripts/run.mjs"), fakeLauncher);
@@ -257,7 +254,7 @@ function fixture(t: TestContext, options: Record<string, unknown> = {}) {
   };
 }
 
-test("every sample must pass live detection, project build and original tests before any model is started", async t => {
+test("every sample must pass source fragment, build and original test checks before a model starts", async t => {
   const { runBatch } = await import(moduleUrl);
   for (const stage of ["scan", "build", "test"]) {
     const f = fixture(t, { failureStage: stage, failureOrdinal: 3 });
@@ -269,7 +266,8 @@ test("every sample must pass live detection, project build and original tests be
     assert.equal(report.stage, stage);
     assert.equal(report.passed, false);
     assert.equal(report.samples[2][stage].status, "BLOCKED");
-    assert.ok(f.events().every(e => ["scan", "build", "test"].indexOf(e.stage) <= ["scan", "build", "test"].indexOf(stage)));
+    if (stage === "scan") assert.throws(() => f.events(), { code: "ENOENT" });
+    else assert.ok(f.events().every(e => ["build", "test"].indexOf(e.stage) <= ["build", "test"].indexOf(stage)));
   }
 });
 
@@ -299,8 +297,8 @@ test("preflight gates form barriers and independent projects overlap without sha
   assert.equal(peak, 2);
   const events = f.events();
   const stages = events.map(e => e.stage);
-  for (const [left, right] of [["scan", "build"], ["build", "test"]])
-    assert.ok(stages.lastIndexOf(left) < stages.indexOf(right));
+  assert.ok(stages.lastIndexOf("build") < stages.indexOf("test"));
+  assert.ok(stages.every(stage => stage === "build" || stage === "test"));
   assert.ok(events.every(e => e.unsigned === "1"));
   const summary = f.result("summary.json");
   assert.equal(summary.preflight.passed, true);
@@ -326,19 +324,19 @@ test("preflight-only runs all three checks without a host and can select normal 
 test("skip-preflight starts Skill cases directly and labels the batch as skipped", async t => {
   const { runBatch } = await import(moduleUrl);
   const { formatBatchProgress } = await import(traceUrl);
-  const f = fixture(t, { failureStage: "scan", failureOrdinal: 1 });
+  const f = fixture(t);
   for (const flag of ["--preflight-only", "--list"])
     await assert.rejects(runBatch([...f.args, "--skip-preflight", flag], f.host), /--skip-preflight/);
   const started: number[] = [];
   const status = await runBatch([...f.args, "--skip-preflight"], { ...f.host, async runDevecoCase(o: {
-    item: { ordinal: number }; target: string; baselineScan: unknown; baselineIssue: unknown;
-    selection: { target: string; sourceSha256: string };
+    item: { ordinal: number }; target: string; preflightSkipped: boolean;
+    fragmentProof: { method: string; files: { filePath: string; sourceSha256: string }[] };
   }) {
     started.push(o.item.ordinal);
-    assert.equal(o.baselineScan, null);
-    assert.equal(o.baselineIssue, undefined);
-    assert.equal(o.selection.target, o.target);
-    assert.match(o.selection.sourceSha256, /^[a-f0-9]{64}$/);
+    assert.equal(o.preflightSkipped, true);
+    assert.equal(o.fragmentProof.method, "dataset-source-fragments");
+    assert.equal(o.fragmentProof.files[0].filePath, o.target);
+    assert.match(o.fragmentProof.files[0].sourceSha256, /^[a-f0-9]{64}$/);
     return { code: 0, taskCalls: [] };
   } });
   assert.equal(status, 3); // The mock sessions have no candidate validation evidence.

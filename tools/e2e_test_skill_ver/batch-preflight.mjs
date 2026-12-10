@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { matchingFindings } from "./case-evidence.mjs";
+import { fragmentEvidence } from "./source-fragments.mjs";
 
 const ordinalDir = ordinal => String(ordinal).padStart(3, "0");
 const read = file => JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
@@ -121,6 +121,22 @@ export async function runPreflight(selected, setup) {
       save();
       console.log("批量自检阶段：" + ({ scan: "原始异味", build: "原工程编译", test: "重构前测试" })[stage]);
       await runProjectQueue([...projects.values()], setup.jobs, setup.stopping, async project => {
+        if (stage === "scan") {
+          for (const sample of project.samples) {
+            const row = byOrdinal.get(sample.item.ordinal);
+            try {
+              const proof = fragmentEvidence(sample);
+              const selection = path.join(project.dir, ordinalDir(row.ordinal), "selection.json");
+              setup.writeJson(selection, { report: sample.report, proof });
+              row.scan = { status: "PASS", method: proof.method, evidence: selection };
+            } catch (error) {
+              row.scan = { status: "BLOCKED", reason: error.message };
+              console.warn(`[${row.ordinal}] scan ${error.message}`);
+            }
+          }
+          save();
+          return;
+        }
         let result;
         try {
           setup.checkSource(project.project);
@@ -138,24 +154,7 @@ export async function runPreflight(selected, setup) {
           const dir = path.join(project.dir, ordinalDir(row.ordinal));
           const outcome = { status: "BLOCKED", log: result.log };
           if (result.error || configError || result.code === null) outcome.reason = result.error ?? configError ?? "预检进程未正常结束";
-          else if (stage === "scan") {
-            const file = path.join(dir, "scan-result.json"), scan = readIfExists(file);
-            outcome.evidence = file;
-            if (result.code === 0 && Array.isArray(scan?.issues) &&
-                sample.scanFiles.every(name => scan.scannedFiles?.includes(name))) {
-              const issues = matchingFindings(scan.issues, sample, setup.hashSource(sample.target));
-              outcome.detector = scan.detector;
-              outcome.scope = scan.scopePath;
-              outcome.scannedFileCount = scan.filesInProjectScan;
-              if (issues.length === 1) {
-                const selection = path.join(dir, "selection.json");
-                setup.writeJson(selection, issues[0]);
-                outcome.status = "PASS";
-                outcome.issueId = issues[0].issueId;
-                outcome.selection = selection;
-              } else outcome.reason = `原始异味匹配 ${issues.length} 条，需要唯一命中`;
-            } else outcome.reason = scan?.reason || "缺少完整现场检测回执";
-          } else if (stage === "build") {
+          else if (stage === "build") {
             outcome.evidence = path.join(project.dir, "build", "build-evidence.json");
             if (result.code === 0 && build?.status === "PASS" && build.completionEvidence === true)
               outcome.status = "PASS";

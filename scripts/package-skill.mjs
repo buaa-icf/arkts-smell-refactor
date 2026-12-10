@@ -21,8 +21,9 @@ const repository = path.resolve(
 const skillSource = path.join(repository, "skills/arkts-smell-refactor");
 const bridgeRelative = "deveco-plugin/src/main/resources/bridge";
 const batchRunner = "tools/deveco-batch-100-runner.mjs";
-const batchHostModules = ["deveco-host.mjs", "deveco-native.mjs", "case-evidence.mjs", "case-workflow.mjs", "case-timing.mjs", "batch-preflight.mjs", "watch-trace.mjs"];
+const batchHostModules = ["deveco-host.mjs", "deveco-native.mjs", "case-evidence.mjs", "case-workflow.mjs", "case-timing.mjs", "batch-preflight.mjs", "source-fragments.mjs", "watch-trace.mjs"];
 const batchDataset = "data/batch-100.json";
+const batchFragments = "data/batch-source-fragments.json";
 const releaseSources = ["tools/run_batch_100.ps1", batchDataset];
 const releaseNames = releaseSources.map((source) => path.basename(source));
 const readJson = (file) =>
@@ -131,6 +132,7 @@ function sourceDigest() {
     "scripts/skill-package-integrity.mjs",
     batchRunner,
     ...batchHostModules.map((name) => `tools/e2e_test_skill_ver/${name}`),
+    batchFragments,
     ...releaseSources,
     ...files(path.join(repository, "src")).map((name) => "src/" + name),
     ...files(skillSource).map((name) => "skills/arkts-smell-refactor/" + name),
@@ -281,6 +283,9 @@ function buildContents(staging) {
   }
   const hostDirectory = path.join(staging, "scripts/e2e_test_skill_ver");
   fs.mkdirSync(hostDirectory, { recursive: true });
+  const fragmentFile = path.join(repository, batchFragments);
+  noLinks(fragmentFile);
+  fs.copyFileSync(fragmentFile, path.join(hostDirectory, path.basename(batchFragments)), fs.constants.COPYFILE_EXCL);
   for (const name of batchHostModules) {
     const file = path.join(repository, "tools/e2e_test_skill_ver", name);
     noLinks(file);

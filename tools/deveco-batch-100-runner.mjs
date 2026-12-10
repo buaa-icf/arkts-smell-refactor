@@ -14,6 +14,7 @@ const moduleRoot = new URL(fs.existsSync(new URL("./e2e_test_skill_ver/case-evid
 const { ownedRuns, recoveryFacts, evaluateSession } = await import(new URL("case-evidence.mjs", moduleRoot));
 const { runPreflight, runProjectQueue } = await import(new URL("batch-preflight.mjs", moduleRoot));
 const { readWorkspaceReady, refactorLimitMs, sampleTiming } = await import(new URL("case-timing.mjs", moduleRoot));
+const { fragmentEvidence } = await import(new URL("source-fragments.mjs", moduleRoot));
 const rules = new Set(["feature-envy", "long-method", "switch-statement", "code-clone-fragment"]
   .map(name => "@extrulesproject/" + name + "-check"));
 // Keep the same source/config/resource boundary as Skill's frozen project snapshot.
@@ -116,7 +117,7 @@ function targetUnder(workspace, name) {
   return canonical;
 }
 
-function locate(item, workspace) {
+export function locate(item, workspace) {
   const target = targetUnder(workspace, item.filePath), repo = path.join(workspace, item.sourceProject);
   let project = path.dirname(target);
   while (!(existsFile(path.join(project, "build-profile.json5")) &&
@@ -411,15 +412,15 @@ async function runCase(selected, setup, signal) {
   const info = { ordinal: item.ordinal, filePath: item.filePath, rule: item.messages[0].rule, testKind: item.testKind,
     refactorLimitMs: refactorLimitMs(item.messages[0]),
     commitHash: item.commitHash, gitHead: repositoryHead(repo), baselineSha256: state.baseline,
-    sourceSha256: fileHash(target, Buffer.allocUnsafe(65536)), project, startedAt, devecoRunDurationMs: null,
-    baselineScan: setup.preflightScan === null ? null :
-      { scannedFileCount: setup.preflightScan.scannedFileCount, detector: setup.preflightScan.detector } };
+    sourceSha256: fileHash(target, Buffer.allocUnsafe(65536)), project, startedAt, devecoRunDurationMs: null };
   const journal = setup.journal;
   const reportFile = path.join(dir, "input.json");
   writeJson(reportFile, report);
   writeJson(path.join(dir, "sample.json"), info);
   writeJson(journal, state);
   try {
+    info.fragmentProof = fragmentEvidence(selected);
+    writeJson(path.join(dir, "source-fragments.json"), info.fragmentProof);
     const doctor = await invoke(state, journal, "doctor");
     if (doctor.result.verdict !== "PASS" || doctor.result.stop !== false) throw new Error("预检未通过");
     signal.throwIfAborted();
@@ -431,8 +432,7 @@ async function runCase(selected, setup, signal) {
     try {
       host = await setup.runDevecoCase({
         project, item, target, runs: state.runs, recoveryToken: state.recoveryToken, launcher: state.launcher,
-        reportFile, baselineIssue: setup.baselineIssue, baselineScan: info.baselineScan, scanFiles: selected.scanFiles,
-        ...(info.baselineScan === null ? { selection: { target, report, peers: selected.peers, sourceSha256: info.sourceSha256 } } : {}),
+        reportFile, fragmentProof: info.fragmentProof, preflightSkipped: setup.preflightSkipped,
         config: state.config, batchEnv, outputDirectory: dir, signal, command: setup.command,
         timeoutMs: setup.timeoutMs, model: setup.model, nativeUI: setup.nativeUI,
         onSpawn(pid) { state.pending.pid = pid; writeJson(journal, state); },
@@ -590,7 +590,6 @@ export async function runBatch(argv, testHost = {}) {
     const openHarmonySdk = args["--openharmony-sdk"] && fs.realpathSync(args["--openharmony-sdk"]);
     if (openHarmonySdk && !fs.statSync(openHarmonySdk).isDirectory())
       throw new Error("OpenHarmony SDK 根路径必须为目录：" + openHarmonySdk);
-    const hashSource = target => fileHash(target, Buffer.allocUnsafe(65536));
     const sources = new Map();
     for (const item of selected)
       if (!sources.has(item.project)) sources.set(item.project, baseline(item.project));
@@ -629,27 +628,24 @@ export async function runBatch(argv, testHost = {}) {
         console.warn("无法打开 trace 窗口：" + error.message);
       }
     }
-    let scans;
     if (skipPreflight) {
-      console.log("批量自检：已跳过。每条样例仍需现场扫描和完整候选验收。");
+      console.log("批量自检：已跳过。每条样例仍核对固定源码片段并执行候选验收。");
     } else {
       const preflight = await runPreflight(selected, { output, launcher: entry, config, jobs,
-        marker: preflightMarker, stopping: () => stopping, writeJson, checkSource, hashSource, environment });
+        marker: preflightMarker, stopping: () => stopping, writeJson, checkSource, environment });
       summary.preflight = { passed: preflight.passed, stage: preflight.stage, evidence: preflight.file };
       summary.stopReason = preflight.stopReason ?? null;
       save();
       if (!preflight.passed) return 3;
       if (args["--preflight-only"]) return 0;
-      scans = new Map(preflight.samples.map(row => [row.ordinal, row.scan]));
     }
     fs.mkdirSync(activeCases, { recursive: true });
     const runDevecoCase = testHost.runDevecoCase ?? (await import(new URL("deveco-host.mjs", moduleRoot))).runDevecoCase;
     await runProjectQueue(selected, jobs, () => stopping || !!summary.stopReason, async sample => {
       const journal = path.join(activeCases, String(sample.item.ordinal) + ".json");
-      const preflightScan = skipPreflight ? null : scans.get(sample.item.ordinal);
       const result = await runCase(sample, { launcher: entry, output, config, journal, command, model, timeoutMs,
-        runDevecoCase, environment, checkSource, preflightScan, nativeUI: summary.nativeUI,
-        baselineIssue: skipPreflight ? undefined : readJson(preflightScan.selection) }, controller.signal);
+        runDevecoCase, environment, checkSource, nativeUI: summary.nativeUI,
+        preflightSkipped: skipPreflight }, controller.signal);
       results.push(result);
       results.sort((a, b) => a.ordinal - b.ordinal);
       summary.timing.withinLimit += Number(result.withinLimit);

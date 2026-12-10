@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import type { PluginConfig } from "./client/config.js";
 import { devecoBuildGate, devecoTestGate } from "./gate.js";
 import { taskForScannedIssue } from "./ide/candidates.js";
-import { BridgeContext, configureEnvironment } from "./ide/common.js";
-import { scan } from "./ide/scan.js";
-import type { Json } from "./models.js";
+import { configureEnvironment } from "./ide/common.js";
+import { normalizeIssues } from "./ide/scan.js";
 import { installCancellationHandlers } from "./process.js";
 import { freezeTestPlan } from "./test_plan.js";
 import { hash, isFile, readJson, within, writeJson } from "./utils.js";
@@ -29,7 +29,7 @@ function caseDir(dir: string, sample: Sample): string {
 export async function runBatchPreflight(
   config: PluginConfig, file: string, stage: string,
 ): Promise<number> {
-  if (!["scan", "build", "test"].includes(stage)) throw new Error("批测预检阶段无效");
+  if (!["build", "test"].includes(stage)) throw new Error("批测预检阶段无效");
   installCancellationHandlers();
   const specFile = fs.realpathSync(file), dir = path.dirname(specFile);
   const spec = readJson(specFile) as ProjectSpec;
@@ -43,35 +43,24 @@ export async function runBatchPreflight(
     throw new Error("预检工程或样例规格无效");
   configureEnvironment(config);
   const buildDir = path.join(dir, "build");
-  if (stage === "scan") {
-    const scanner = path.join(config.backend, "deveco-plugin/src/main/resources/bridge/homecheck_scan.cjs");
-    const ctx = new BridgeContext(config, source, scanner, () => {});
-    const scanDir = path.join(dir, "project-scan");
-    const result: Json = await scan(ctx, { scopePath: source }, scanDir).catch((error: Error) => ({
-      reason: error.message,
-    }));
-    for (const sample of spec.samples) {
-      const evidence = path.join(caseDir(dir, sample), "scan-result.json");
-      const covered = sample.scanFiles.filter(file => result.scannedFiles?.includes(file));
-      if (covered.length !== sample.scanFiles.length) {
-        writeJson(evidence, { scanDir, reason: result.reason ?? "实际扫描未覆盖全部目标文件" });
-        continue;
-      }
-      const issues = result.issues.filter((issue: {absolutePath: string}) =>
-        covered.includes(issue.absolutePath));
-      writeJson(evidence, { scannedFiles: covered, issues, scanDir,
-        scopePath: result.scopePath, filesInProjectScan: result.fileCount, detector: result.detector });
-    }
-    return 0;
-  }
   if (stage === "build") {
     let instrument = false;
     for (const sample of spec.samples) {
       const taskDir = caseDir(dir, sample);
-      const issue = readJson(path.join(taskDir, "selection.json"));
-      const files = [{ filePath: issue.absolutePath, sourceSha256: issue.sourceSha256 }, ...(issue.relatedTargets ?? [])];
-      if (files.some((file) => !within(file.filePath, source) || !isFile(file.filePath) || hash(file.filePath) !== file.sourceSha256))
-        throw new Error("预检代码在扫描后发生变化");
+      const { report, proof } = readJson(path.join(taskDir, "selection.json"));
+      const issues = normalizeIssues(report, source);
+      const issue = issues[0];
+      const files = [{ ...issue, filePath: issue?.absolutePath }, ...(issue?.relatedTargets ?? [])];
+      if (issues.length !== 1 || !issue.supported || proof?.method !== "dataset-source-fragments" ||
+          createHash("sha256").update(JSON.stringify(report)).digest("hex") !== proof.reportSha256 ||
+          !Array.isArray(proof.files) || proof.files.length !== files.length ||
+          files.some((file, i) => {
+            const verified = proof.files[i];
+            return !verified || !within(file.filePath, source) || !isFile(file.filePath) ||
+              file.filePath !== verified.filePath || file.sourceSha256 !== verified.sourceSha256 ||
+              file.startLine < verified.start || file.endLine > verified.end || hash(file.filePath) !== file.sourceSha256;
+          }))
+        throw new Error("预检源码或异味标注与片段回执不一致");
       const task = taskForScannedIssue({ ...issue, rawMessage: { ...issue.rawMessage, testKind: sample.testKind } },
         source, source, path.join(taskDir, "input.json"));
       writeJson(path.join(taskDir, "task.json"), task);

@@ -46,7 +46,7 @@ import {
   snapshot,
 } from "./common.js";
 
-/** Use the live detector's exact target and peers for both preparation and baseline tests. */
+/** Use the selected issue's exact target and peers for preparation and baseline tests. */
 export function taskForScannedIssue(
   issue: Json,
   original: string,

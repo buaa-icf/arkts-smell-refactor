@@ -1,10 +1,53 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { relatedCloneRanges, type CloneRangePair } from "../src/analysis/clone_ranges.js";
 import type { Issue } from "../src/client/types.js";
+import { normalizeIssues } from "../src/ide/scan.js";
 
 const matcherUrl = new URL("../../tools/e2e_test_skill_ver/case-evidence.mjs", import.meta.url).href;
+
+test("batch verifies both fixed clone fragments and opens the imported issue without scanning", async t => {
+  const { fragmentEvidence } = await import(new URL("../../tools/e2e_test_skill_ver/source-fragments.mjs", import.meta.url).href);
+  const { startCase } = await import(new URL("../../tools/e2e_test_skill_ver/case-workflow.mjs", import.meta.url).href);
+  const project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "arkts-clone-fragment-")));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const left = "entry/src/main/ets/Left.ets", right = "entry/src/main/ets/Right.ets";
+  const target = path.join(project, left), peer = path.join(project, right);
+  const anchor = "export function clone(x: number) {";
+  const fragment = [anchor, "  return x * 2;", "}"].join("\n");
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, fragment);
+  fs.writeFileSync(peer, "\uFEFF" + fragment.replaceAll("\n", "\r\n"));
+  const message = { rule: "@extrulesproject/code-clone-fragment-check", line: 1, rangeStart: 1, rangeEnd: 3,
+    message: `Code Clone Type-1: ${left}:1-3 is similar to ${right}:1-3` };
+  const report = [{ filePath: left, messages: [message] }];
+  const reportFile = path.join(project, "input.json");
+  fs.writeFileSync(reportFile, JSON.stringify(report));
+  const fingerprint = { start: 1, end: 3, anchorLine: 1, anchor, digest: createHash("sha256").update(fragment).digest("hex") };
+  const sample = { project, target, peers: [{ path: peer }], report,
+    item: { ...report[0], sourceFragments: [fingerprint, fingerprint] } };
+  const fragmentProof = fragmentEvidence(sample);
+  const spec = { project, reportFile, fragmentProof, testKind: "local-test" };
+  const calls: string[] = [];
+  const invoke = async (command: string) => {
+    calls.push(command);
+    if (command === "import") return { responseFile: "imported.json", result: { issues: normalizeIssues(report, project) } };
+    if (command === "prepare") return { result: { taskHandle: "task" } };
+    return { result: { workspaceId: "workspace" } };
+  };
+  assert.equal((await startCase(spec, invoke)).verdict, "READY");
+  assert.deepEqual(calls, ["import", "prepare", "open-workspace"]);
+  calls.length = 0;
+  // Preserve the regex anchor while changing the other clone lines.
+  fs.writeFileSync(peer, fragment.replace("x * 2", "x * 3"));
+  assert.throws(() => fragmentEvidence(sample), /固定源码片段不匹配/);
+  await assert.rejects(startCase(spec, invoke), /片段核验后发生变化/);
+  assert.deepEqual(calls, []);
+});
 
 test("提交只收尾已达终态的批测候选，只应用本工作区验收通过的候选", async () => {
   const { validateCase } = await import(new URL("../../tools/e2e_test_skill_ver/case-workflow.mjs", import.meta.url).href);

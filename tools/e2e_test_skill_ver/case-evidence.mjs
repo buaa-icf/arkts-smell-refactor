@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { fragmentReportMessage, matchesFragmentIssue } from "./source-fragments.mjs";
 
 const uuid = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const samePath = (a, b) => typeof a === "string" && typeof b === "string" && path.relative(a, b) === "";
@@ -212,27 +213,38 @@ export function evaluateSession(state, selected, info, host, checkAppliedTree) {
     host.reason || "DevEco 未在完整会话中成功加载并执行指定 Skill");
   const rows = ownedRuns(state), byMethod = method => rows.filter(r => r.method === method);
   const receipts = skillReceipts(state);
-  check(!byMethod("task.execute").length && !receipts.some(r => r.command === "import"), "检测到后端 execute 或报告导入，未走指定端到端链路");
+  check(!byMethod("task.execute").length, "检测到后端 execute，未走指定端到端链路");
   const response = row => {
     check(row.state === "SUCCEEDED", "外层操作未完成：" + row.method);
     return checkedJson(path.join(row.dir, "response.json"));
   };
-  const scans = byMethod("scan.start").filter(row => row.state === "SUCCEEDED").map(row => ({ row, result: response(row) }))
-    .filter(({ row, result }) => samePath(result.runDirectory, row.dir) &&
-      liveScanMatches(result, state.project, info.baselineScan, selected.scanFiles));
-  check(scans.length, info.baselineScan === null ? "现场扫描缺少工程范围、检测规则或目标文件证据" :
-    "现场扫描的工程范围、检测规则或目标文件与预检不一致");
-  const scansWithMatches = scans.map(({ row, result }) => ({
-    id: row.id, issues: matchingFindings(result.issues, selected, info.sourceSha256),
-  }));
-  const uniqueMatches = scansWithMatches.filter(scan => scan.issues.length === 1);
-  if (!uniqueMatches.length) {
-    check(!byMethod("task.prepare").length && !host.taskCalls.length && !recoveryFacts(state, rows).transactions.length,
-      "现场目标无法唯一定位，但外层仍准备任务、调度了子 Agent 或应用了业务修改");
-    return { verdict: "INCOMPLETE", reason: "现场扫描未唯一复现清单指定的异味", scanRunIds: scansWithMatches.map(s => s.id) };
+  let selections;
+  if (info.fragmentProof) {
+    const message = fragmentReportMessage(path.join(state.dir, "input.json"), info.fragmentProof);
+    const receipt = one(receipts.filter(row => row.command === "import"), "已核验的批测标注导入");
+    const issues = receipt.result?.issues;
+    check(!byMethod("scan.start").length && issues?.length === 1 &&
+      matchesFragmentIssue(issues[0], message, info.fragmentProof), "导入的异味与已核验源码片段不一致");
+    selections = [{ issues }];
+  } else {
+    check(!receipts.some(row => row.command === "import"), "旧批测链路收到非预期报告导入");
+    const scans = byMethod("scan.start").filter(row => row.state === "SUCCEEDED").map(row => ({ row, result: response(row) }))
+      .filter(({ row, result }) => samePath(result.runDirectory, row.dir) &&
+        liveScanMatches(result, state.project, info.baselineScan, selected.scanFiles));
+    check(scans.length, info.baselineScan === null ? "现场扫描缺少工程范围、检测规则或目标文件证据" :
+      "现场扫描的工程范围、检测规则或目标文件与预检不一致");
+    const scansWithMatches = scans.map(({ row, result }) => ({
+      id: row.id, issues: matchingFindings(result.issues, selected, info.sourceSha256),
+    }));
+    selections = scansWithMatches.filter(scan => scan.issues.length === 1);
+    if (!selections.length) {
+      check(!byMethod("task.prepare").length && !host.taskCalls.length && !recoveryFacts(state, rows).transactions.length,
+        "现场目标无法唯一定位，但外层仍准备任务、调度了子 Agent 或应用了业务修改");
+      return { verdict: "INCOMPLETE", reason: "现场扫描未唯一复现清单指定的异味", scanRunIds: scansWithMatches.map(s => s.id) };
+    }
   }
   const prep = one(byMethod("task.prepare"), "准备任务"), prepared = response(prep);
-  const scan = one(uniqueMatches.filter(s => s.issues[0].issueId === prepared.issue?.issueId), "选定的原始现场异味");
+  const scan = one(selections.filter(s => s.issues[0].issueId === prepared.issue?.issueId), "选定的原始异味");
   const issue = scan.issues[0];
   check(prepared.taskHandle === prep.id &&
     prepared.issue?.rawMessage?.testKind === selected.item.testKind && samePath(prepared.originalRoot, state.project),
@@ -261,7 +273,8 @@ export function evaluateSession(state, selected, info, host, checkAppliedTree) {
   check(isDeepStrictEqual(candidate, value.candidate), "候选冻结清单与验收回执不一致");
   const finished = checkedJson(path.join(prep.dir, "finish-result.json"));
   check(finished.state === "FINISHED" && finished.taskHandle === prep.id, "宿主未完成本条任务收尾");
-  const summary = { scanRunId: scan.id, issueId: issue.issueId, taskHandle: prep.id, workspaceId: workspace.id,
+  const summary = { ...(scan.id ? { scanRunId: scan.id } : { selectionMethod: info.fragmentProof.method }),
+    issueId: issue.issueId, taskHandle: prep.id, workspaceId: workspace.id,
     attempts: attempts.length, candidateId: row.id, candidateVerdict: candidate.verdict, verdict: candidate.verdict,
     reason: value.result.failureReason ?? value.result.reason };
   const applications = receipts.filter(r => r.command === "apply");
