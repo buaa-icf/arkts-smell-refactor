@@ -38,7 +38,7 @@ export function assertTaskOpen(ctx: BridgeContext, taskHandle: string): void {
 export function cleanupAttempt(run: string, method: string, completed: boolean, pipeline: Json = {}): CacheCleanupReport & { deferred?: boolean } {
   const result = report();
   if (!completed || pipeline.timedOut || (pipeline.steps ?? []).some((step: Json) =>
-    step.timedOut || /超时|超过.*时间|时间超过|timed?\s*out|timeout|已中止/i.test(step.reason ?? ""))) {
+    step.timedOut || step.timeoutKind || /超时|超过.*时间|时间超过|timed?\s*out|timeout|已中止/i.test(step.reason ?? ""))) {
     const deferred = { ...result, retained: [run], deferred: true,
       warnings: ["异常或超时后无法确认子进程已退出，暂缓清理；确认所有编辑、构建及测试进程停止后再调用 finish"] };
     writeJson(path.join(run, "cache-cleanup.json"), { ...deferred, updatedAt: new Date().toISOString() });

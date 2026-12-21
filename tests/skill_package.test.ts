@@ -9,6 +9,9 @@ import { spawnSync } from "node:child_process";
 const repository = path.resolve(".");
 const packager = path.join(repository, "scripts/package-skill.mjs");
 const releaseAttachments = ["run_batch_100.ps1", "batch-100.json"];
+// This integration test builds four complete distributions and installs one.
+// Installation copies and verifies the same dependency tree as a build.
+const packageTimeout = 90_000;
 function node(
   script: string,
   args: string[],
@@ -68,7 +71,7 @@ function onlyLatestArtifacts(output: string) {
 
 test(
   "standalone Skill package runs offline outside its repository and selects two projects at invocation",
-  { timeout: 180_000 },
+  { timeout: 5 * packageTimeout + 60_000 },
   (t) => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "arkts-skill-package-"));
     t.after(() => {
@@ -85,7 +88,7 @@ test(
       ["--output", output],
       base,
       process.env,
-      90_000,
+      packageTimeout,
     );
     assert.equal(packaged.status, 0, packaged.stderr + packaged.stdout);
     onlyLatestArtifacts(output);
@@ -162,28 +165,15 @@ test(
     );
 
     const unpacked = path.join(base, "ZIP 解压目录");
+    // bsdtar can also read TGZ, so check the actual ZIP local header first.
+    assert.equal(fs.readFileSync(summary.zipArchive).readUInt32LE(0), 0x04034b50);
+    fs.mkdirSync(unpacked);
     const extraction =
       process.platform === "win32"
         ? spawnSync(
-            path.join(
-              process.env.SystemRoot || "C:\\Windows",
-              "System32/WindowsPowerShell/v1.0/powershell.exe",
-            ),
-            [
-              "-NoProfile",
-              "-NonInteractive",
-              "-Command",
-              "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:ARKTS_TEST_ARCHIVE, $env:ARKTS_TEST_DESTINATION)",
-            ],
-            {
-              env: {
-                ...process.env,
-                ARKTS_TEST_ARCHIVE: summary.zipArchive,
-                ARKTS_TEST_DESTINATION: unpacked,
-              },
-              encoding: "utf8",
-              windowsHide: true,
-            },
+            path.join(process.env.SystemRoot || "C:\\Windows", "System32/tar.exe"),
+            ["-xf", summary.zipArchive, "-C", unpacked],
+            { encoding: "utf8", windowsHide: true },
           )
         : spawnSync("unzip", ["-q", summary.zipArchive, "-d", unpacked], {
             encoding: "utf8",
@@ -294,6 +284,7 @@ test(
       [],
       base,
       env,
+      packageTimeout,
     );
     assert.equal(installed.status, 0, installed.stderr + installed.stdout);
     const skill = JSON.parse(installed.stdout).skillDirectory;
@@ -402,7 +393,7 @@ function trigger(message) {
 }
 cp.spawnSync = function(command, args, options) {
   const executable = path.basename(String(command)).toLowerCase();
-  const zip = executable === 'zip' || (executable === 'powershell.exe' && Array.isArray(args) && args.some(arg => String(arg).includes('CreateFromDirectory')));
+  const zip = executable === 'zip' || (executable === 'tar.exe' && args.includes('-cf') && args.some(arg => arg.endsWith('.zip')));
   if (!injected && process.env.ARKTS_TEST_FAILURE === 'archive' && zip) {
     trigger('injected ZIP archive failure');
     return { status: 17, stdout: '', stderr: 'injected ZIP archive failure' };
@@ -435,7 +426,7 @@ syncBuiltinESMExports();
           ARKTS_TEST_OBSERVED: observed,
           ARKTS_TEST_OUTPUT: output,
         },
-        90_000,
+        packageTimeout,
       );
       assert.equal(failed.status, 2, failed.stdout + failed.stderr);
       assert.ok(fs.existsSync(observed), failed.stdout + failed.stderr);
@@ -461,7 +452,7 @@ syncBuiltinESMExports();
       ["--output", output],
       base,
       process.env,
-      90_000,
+      packageTimeout,
     );
     assert.equal(repeated.status, 0, repeated.stderr + repeated.stdout);
     assert.equal(

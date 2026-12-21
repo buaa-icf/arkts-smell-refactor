@@ -15,10 +15,15 @@ import { executePipeline } from "../src/runner.js";
 const name = "entry/src/main/ets/Page.ets";
 const source = "export class Page {\n  work(): number { return 1; }\n  other(): number { return 9; }\n}\n";
 
-function setup(t: TestContext) {
+function setup(t: TestContext, signing = false) {
   const base = fixture(t), root = path.join(base, "中文外部工程"), target = path.join(root, name);
   writeText(target, source);
   writeText(path.join(root, "build-profile.json5"), '{modules:[{name:"entry",srcPath:"entry"}]}');
+  if (signing) writeJson(path.join(root, "build-profile.json5"), {
+    modules: [{ name: "entry", srcPath: "entry" }],
+    app: { products: [{ name: "default", signingConfig: "release" }],
+      signingConfigs: [{ name: "release", material: { storeFile: "missing.p12" } }] },
+  });
   writeText(path.join(root, "hvigor/hvigor-config.json5"), "{}");
   for (const [suite, method] of [["Original", "work"], ["Other", "other"]]) {
     writeText(path.join(root, `entry/src/test/${suite}.test.ets`),
@@ -44,6 +49,23 @@ function setup(t: TestContext) {
 }
 const code = (expected: string) => (error: unknown) => error instanceof BridgeError && error.code === expected;
 const pass = async () => ({ verdict: "PASS", steps: [{ name: "review-agent", status: "PASS", duration_seconds: 0 }] });
+
+test("外部编辑免签，正式验收仍读取冻结的原签名配置", async t => {
+  const f = setup(t, true), profile = "build-profile.json5", original = hash(path.join(f.root, profile));
+  const edited = path.join(f.opened.editDirectory, profile);
+  assert.deepEqual(readJson(edited).app.signingConfigs, []);
+  assert.equal(readJson(edited).app.products[0].signingConfig, undefined);
+  f.edit();
+  const response = await f.validate(async (_ctx, dir) => {
+    const stage = readJson(path.join(dir, "task.json")).project_root;
+    assert.equal(hash(path.join(stage, profile)), original);
+    return pass();
+  });
+  assert.equal(response.candidate.verdict, "PASS");
+  assert.equal(hash(path.join(f.root, profile)), original);
+  writeText(edited, "{}");
+  await assert.rejects(f.validate(pass), code("INVALID_INPUT"));
+});
 
 test("external workspace exposes no tests and freezes original test identity before editing", async t => {
   const f = setup(t), baseline = snapshot(f.root);
@@ -235,6 +257,19 @@ test("external DevEco HomeGraph cache is excluded while production changes remai
   assert.equal(fs.existsSync(path.join(f.root, ".homegraph")), false);
 });
 
+test("external validation discards new DevEco tool output but still rejects config edits", async t => {
+  const f = setup(t);
+  writeText(path.join(f.opened.editDirectory, ".deveco/tool-output/out_demo/s0.txt"), "output");
+  writeText(path.join(f.opened.editDirectory, ".deveco/.gitignore"), "tool-output/");
+  await assert.rejects(f.validate(pass), code("NO_CHANGES"));
+  f.edit();
+  const response = await f.validate(pass);
+  assert.deepEqual(response.candidate.changes.map((change: Json) => change.relativePath), [name]);
+  assert(!fs.existsSync(path.join(response.runDirectory, "staging", path.basename(f.root), ".deveco")));
+  writeText(path.join(f.opened.editDirectory, ".deveco/config.json"), "{}");
+  await assert.rejects(f.validate(pass), code("INVALID_INPUT"));
+});
+
 for (const mutation of ["test", "config", "delete"] as const) {
   test(`external validation rejects ${mutation} changes before running tools`, async t => {
     const f = setup(t);
@@ -293,6 +328,26 @@ test("verification cannot seal a candidate if frozen task evidence is modified",
     writeJson(path.join(taskDir, "task.json"), task);
     return pass();
   }), code("CANDIDATE_CHANGED"));
+});
+
+test("外部验收重复相同诊断停止自动返修，保留失败候选和原始报告", async t => {
+  const f = setup(t);
+  for (const attempt of [0, 1]) {
+    f.edit(2 + attempt);
+    const response = await f.validate(async (_ctx, dir) => {
+      writeJson(path.join(dir, "smell-after.json"), [{ filePath: name, line: 2, message: "same smell" }]);
+      return { verdict: "FAIL", steps: [{ name: "smell", status: "FAIL", duration_seconds: 0 }] };
+    });
+    assert.equal(response.repairEligible, attempt === 0);
+    assert.equal(response.candidate.verdict, "FAIL");
+    const report = readJson(path.join(response.runDirectory, "backend/failure-report.json"));
+    assert.equal(report.issues[0].reason, "same smell");
+    if (attempt) {
+      assert.equal(report.stopReason, "REPEATED_FAILURE");
+      assert.equal(response.result.repairStopReason, report.stopReason);
+      assert.equal(response.repairPromptFile, undefined);
+    }
+  }
 });
 
 test("repair attribution is available without a repair agent and stops after three repairs", async t => {

@@ -126,6 +126,34 @@ Code Clone 专属分析器为已确认同一宿主的 UI 克隆补充 `reactiveE
 
 每条异味默认总执行上限 **1200 秒**，包含 Agent、门禁、修复和 Review；达到上限终止当前进程树并记录超时。重构和返修 Agent 完成编辑与源码自查后，可在隔离工作区调用 `build_project` 或 `arkts_check`（新版对应 `devecocli build` / `devecocli check arkts`）做必要内部验证；提示词要求每轮合计最多两次，首次通过即停止，只有明确属于本轮修改的错误才修复并追加一次。环境或签名失败立即交回。完整的平台门禁仍执行，Linter 按 required/skip 配置；skip 时不为纯风格问题补跑或返修。网页与 `skill` 入口继续禁用；只读评审及 JSON 格式修复仍禁用内部构建/检查工具。
 
+命令行重构、返修和 IDE 外部编辑副本在冻结编辑基线前会移除根目录 `build-profile.json5` 中的签名配置和产品签名引用，避免内部构建依赖其他用户的证书路径。Agent 后续修改该配置仍会被拒绝。原工程和正式验收来源保持不变。
+
+设备测试默认要求签名。仅在本机调试模拟器上验证时，可在启动验收的 PowerShell 会话中设置 `$env:ARKTS_EMULATOR_UNSIGNED = '1'`，结束后用 `Remove-Item Env:ARKTS_EMULATOR_UNSIGNED` 恢复默认。该模式要求 HDC 仅连接一个 `127.0.0.1` 目标且产品名为 `emulator`，安装前还会复核同一目标。无法确认设备或 Hvigor 设备测试接口版本不匹配时，验收会阻塞。
+
+此模式只清理验证副本的签名配置，在设备测试子进程中选择实际生成的未签名 HAP/HSP，不修改 SDK 或重命名产物。仍须通过原测试计划、Hypium 用例和本轮设备执行记录校验。签名报告单列 `UNSIGNED_EMULATOR`，模拟器通过不代表真机签名或安装已验证。
+
+自动返修使用以下默认设置，可在任务配置中调整。
+
+| 配置项 | 默认行为 |
+|---|---|
+| `refactorAgent.idleTimeoutSeconds`、`repairAgent.idleTimeoutSeconds` | 默认 300 秒。新的步骤、工具运行或结束、非空文本事件重置计时，重复事件和 stderr 心跳不续期。工具仍在运行时每段静默最多宽限一次，宽限取 120 秒与空闲上限的较小值。设为 0 关闭空闲监控。 |
+| `refactorAgent.maxIdleRetries`、`repairAgent.maxIdleRetries` | 自动配置为 1。每个内置重构或返修步骤最多新开一次 DevEco 会话，复用原有隔离副本和提示词，可能额外消耗模型额度。显式配置文件未填写或设为 0 时不重试。自定义命令和评审不使用此恢复机制。 |
+| `repairAgent.timeoutSeconds` | 每轮返修最多 420 秒，同时受任务总时限和复测预留限制。 |
+| `validationReserveSeconds` | 默认预留总时限的 15%（最多 180 秒），若本任务已执行的验证轮次耗时更长，则按最长一轮预留。显式设置使用固定秒数，0 关闭。限制返修、空闲重启的准入及模型增量续期，验证仍可用完任务总时限。 |
+| `maxRepeatedFailures` | 同一门禁诊断在本任务中出现 2 次，或针对同一门禁两次无改动、两次被同一批越界文件拒绝，就停止自动返修。0 关闭重复判断，仍受 `maxRepairAttempts` 限制。 |
+
+内置重构和返修开启空闲监控时，平台通过子进程配置加载本地 `agent_stream_plugin.js`。插件按会话至多每 2 秒采样一次非空 `message.part.delta` 文本增量，只向监控器发送会话与消息标识的组合摘要和序号。监控器仅接受当前 `step_start` 对应的递增采样，滤除这些内部记录，不保存增量正文。没有采样时沿用原有空闲策略。评审和自定义命令不加载该插件。
+
+达到标准输出空闲阈值时，若当前消息仍有近期增量，继续等待至最后一次采样后 30 秒（或空闲阈值的一半，取较小值）。后续新采样可滚动续期，最晚到当前步骤上限或扣除验证预留的任务截止时间。单次采样不会重新获得完整的 300 秒。若仍有增量但续期预算用尽，记录 `stream-budget-exhausted`，停止等待且不重试。可在 `agentProgress.stream` 查看采样数、首末采样时间、续期步骤数和实际额外等待秒数。`maxSilenceSeconds` 仍衡量标准输出事件间隔。
+
+启用恢复时，每轮返修的首次调用可提前判断模型停滞。按扣除复测预留后的可用预算计算，标准输出静默达到预算的 40%（最少 90 秒，正常空闲计时器仍有效），且最近 60 秒没有当前消息增量时，才核对会话日志与只读快照。必须保留至少 90 秒和原预算的 30% 才允许提前中断。提前中断标记为 `budgetStall`，仍需通过下方的进程退出和快照复查才能重启。每 3 秒保存一次 `agent-progress-*.json`，`partial: true` 表示只取得中间快照，不能据此推断最终状态。
+
+可选的 Hvigor 离线缓存需要指定 `HVIGOR_USER_HOME`、可信缓存目录 `ARKTS_HVIGOR_SEED` 和独立核验的锁文件摘要 `ARKTS_HVIGOR_LOCK_SHA256`。仅当工程 Hvigor 依赖与缓存目录内 package.json 的 dependencies 完全一致、pnpm-lock.yaml 摘要匹配且目标缓存不存在时，才使用 Hvigor 自带 pnpm 离线安装，冻结锁文件并禁用安装脚本。未命中时继续原有构建流程。
+
+空闲时，内置门禁只核对本次 CLI 启动后、同一会话的 DevEco 运行日志元数据。日志位于 `$XDG_DATA_HOME/deveco/log/deveco.log`，未指定时使用 `~/.local/share/deveco/log/deveco.log`。仅当会话停在模型请求阶段、此前最多执行了 read/grep/glob、旧进程树确认停止、隔离副本快照一致且扣除复测预留后仍有至少 60 秒（空闲上限更短时取该上限），才允许重试。日志缺失、轮转、增量超过 4 MiB、信号不足或已执行编辑和命令时不重试。恢复不增加返修轮数，不重置步骤和任务时限，首次中断的内容不会直接同步。
+
+`result.json` 的步骤记录包含 `agentProgress` 和超时类型 `timeoutKind`。内置门禁在 `agent-progress-*.json` 中记录事件数、首末事件时间、最长静默、阶段及 `idleAttempts` 中的恢复决定。时间均为相对该次 CLI 启动的秒数。阶段 `model-stream` 表示最后观测到模型请求，无法据此断定服务端、网络或客户端中的哪一环停滞。无进展超时归为 `AGENT_IDLE_TIMEOUT`。重复失败或触及复测预留边界时，`repairStopReason` 分别记为 `REPEATED_FAILURE` 或 `VALIDATION_BUDGET_RESERVED`，原始诊断保留在 `failure-report.json`。
+
 首次内部验证的交接要求同时前置到 Agent 启动指令：完成全部编辑和源码自查后，选择 check 或 build 之一，bash description 使用 `ARKTS_FINAL_CHECK`，成功后交回，避免 check 通过后继续 build。运行器仍要求本会话、真实 CLI 成功元数据、覆盖所有已观察到的源码编辑和独立验证步骤；没有标记不会自动终止 Agent，但成功的未标记检查会保留编辑状态，使后续显式收尾有效。失败或证据不完整的检查仍需新编辑后才能通过复验交接。
 
 测试期间，Hvigor 的 stdout/stderr 按行脱敏后实时写入 `test-attempts/<轮次>/<作业>/hvigor.log`，并转发到 `test.log`（返修轮为 `test-repair-N.log`）。同目录 `progress.json` 保存阶段历史、时间、最后输出时间和报告快照路径；已生成的 `test_result.txt`、`coverage.log` 每 0.5 秒采样保存，子进程正常退出前也会最后采样一次。
@@ -152,6 +180,12 @@ Code Clone 专属分析器为已确认同一宿主的 UI 克隆补充 `reactiveE
 
 设备、签名、下载、网络、工具缺失或总超时通常不能通过修改生产代码解决，不进入代码返修。失败分析保留阶段、分类、归因证据、具体文件/位置和可否修复。
 
+每轮评审从变更前后源码及当前传递依赖中提取静态 `$r()`、`$rawfile()` 引用。平台在应用和模块生产资源中查找候选定义，保留匹配条目、文件路径和限定目录，追踪元素别名。媒体和原始文件仅提供文件信息及有界摘要。动态参数、未解析名称、读取失败和超限分别记录。资源定义的存在不能证明运行时跨模块解析等价。
+
+阻塞诊断优先采用本轮门禁报告。测试计划无可选测试、模块不明、冻结计划过期分别记为 `TEST_PLAN_NO_RUNNABLE_TESTS`、`TEST_PLAN_MODULE_UNRESOLVED`、`TEST_PLAN_STALE`。运行阶段保留测试宿主、设备、签名和阶段超时等具体分类及可用的 `reasonCode`。评审进程失败、输出无效、有效但不确定分别记为 `REVIEW_EXECUTION_FAILURE`、`REVIEW_OUTPUT_INVALID`、`REVIEW_UNCERTAIN`。不确定评审明确列出 `missingEvidence` 时记为 `REVIEW_CONTEXT_INCOMPLETE`。这些分类均保持 BLOCKED，证据不足时不推断责任方。
+
+CodeLinter 返回的错误、告警、建议分别对应退出码位 4、2、1。门禁先核对汇总数量和退出码，再按文件路径和本轮改动行筛选，保留新增文件的全部诊断。诊断截断或工具执行异常会阻塞验收，不会沿用上轮的 `linter-after.json`。
+
 Code Clone 专属分析提示要求在宿主 Builder 内保留响应式字段读取，字段差异优先用静态分支标识表达。平台另按原/当前快照生成 `reactive-extraction.json`，定位新增的响应式字段到 Builder 普通 `string/number/boolean` 参数传递。相关测试失败时将前后行号、参数名和修复方向内嵌进返修提示；门禁通过时交给独立评审核对。每轮重新计算，修复后清除旧线索；这是有界词法风险证据，不单独判 FAIL，也不替代 Agent 自查或设备测试。
 
 评审仍要求只输出 JSON。若最终回复带前后说明文字或代码围栏，解析器可接受其中唯一、完整的评审对象，保留全部原字段，无需再次调用模型。JSONL 日志只读取最终文本消息（同消息的多个文本片段合并检查），不借用先前消息或工具输出；普通日志检查完整回复，不直接截取最后一个对象。多个评审对象（即使结论相同）、重复字段、嵌套/数组包装或不完整对象均拒绝，不能从损坏内容中挑出 PASS；重复字段和多份完整结论也不触发仅格式修复。
@@ -175,6 +209,7 @@ feature-envy-0001-getTotalCash/
 ├─ baseline-production/            修改前代码
 ├─ current-production/             修改后代码
 ├─ review-context-production/      直接和传递生产依赖
+├─ review-resources.json           生产资源引用、候选定义、限定目录和未解析项
 ├─ review-diff.patch                修改对比
 ├─ homecheck-report/               各轮检测报告
 ├─ test-plan.json                   测试选择计划

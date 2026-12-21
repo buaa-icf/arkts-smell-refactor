@@ -124,6 +124,27 @@ fixtures.forEach((f, i) =>
         assert.deepEqual(actual[key], f.expected[key], key);
   }),
 );
+test("业务类型名中包含框架词不改变归属，数组元素和比较按实际接收者分析", t => {
+  const current = task(fixture(t));
+  current.message = "Method 'work' is feature-envious toward 'ImageRouter' (ATFD=6).";
+  const source = `class Panel {
+    cache: History
+    @State index: number = 0
+    work(items: ImageRouter[]) {
+      const chosen = items[this.index]
+      // this.cache.fake = chosen.invalid
+      this.cache.start(); this.cache.update(); this.cache.stop()
+      return chosen.id === chosen.parentId
+    }
+  }`;
+  const a = analyzeFeatureEnvy(current, source);
+  assert.equal(a.receiver, "chosen");
+  assert.equal(a.targetType, "ImageRouter");
+  assert.equal(a.ownershipKind, "business-data");
+  assert.equal(a.writeCount, 0);
+  assert.deepEqual(a.accessedMembers.map((v: Json) => v.name), ["id", "parentId"]);
+  assert.equal(a.receiverCandidates[0].type, "History");
+});
 test("生产调用点与响应式风险；隐藏测试不进入 Agent 风险报告", (t) => {
   const root = fixture(t),
     current = task(root);

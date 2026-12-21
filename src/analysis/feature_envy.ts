@@ -1,5 +1,5 @@
 import type { Json, RefactorTask } from "../models.js";
-import { symbolRegion } from "./source.js";
+import { mask, symbolRegion } from "./source.js";
 import { escapeRe } from "../utils.js";
 export function analyzeFeatureEnvy(
   task: RefactorTask,
@@ -9,16 +9,23 @@ export function analyzeFeatureEnvy(
   reactive: string[] = [],
 ): Json {
   const region = symbolRegion(source, task.target.symbol),
-    text = region.text;
-  const types: Record<string, string> = {};
-  for (const m of source.matchAll(
-    /\b(?:let|const|var|private|public|protected)?\s*([A-Za-z_$][\w$]*)\s*:\s*([^=;,)]+)/g,
-  ))
-    types[m[1]] = m[2].trim();
-  for (const m of source.matchAll(
-    /\b([A-Za-z_$][\w$]*)\s*=\s*new\s+([A-Za-z_$][\w$]*)/g,
-  ))
-    types[m[1]] = m[2];
+    text = mask(region.text);
+  const types: Record<string, string> = Object.create(null);
+  // A target-local binding takes precedence over names in unrelated methods.
+  for (const scope of [mask(source), text]) {
+    for (const m of scope.matchAll(
+      /\b([A-Za-z_$][\w$]*)[?]?[ \t]*:[ \t]*([A-Za-z_$][\w$.]*(?:\[\])?(?:[ \t]*\|[ \t]*[\w$.]+)*)[ \t]*(?=[=;,\r\n)]|$)/g,
+    )) types[m[1]] = m[2];
+    for (const m of scope.matchAll(
+      /\b([A-Za-z_$][\w$]*)\s*=\s*new\s+([A-Za-z_$][\w$]*)/g,
+    )) types[m[1]] = m[2];
+    for (const m of scope.matchAll(
+      /\b(?:let|const|var)\s+([\w$]+)\s*=\s*(?:this\.)?([\w$]+)\s*\[/g,
+    )) {
+      const array = types[m[2]];
+      if (array?.endsWith("[]")) types[m[1]] = array.slice(0, -2);
+    }
+  }
   const accesses: Record<string, Record<string, number>> = {},
     writes: Record<string, Record<string, number>> = {};
   for (const m of text.matchAll(
@@ -42,7 +49,7 @@ export function analyzeFeatureEnvy(
     counter[m[2]] = (counter[m[2]] ?? 0) + 1;
   }
   for (const m of text.matchAll(
-    /\b(this\.[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)\??\.([A-Za-z_$][\w$]*)\s*(?:[+\-*/%]?=|\+\+|--)/g,
+    /\b(this\.[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)\??\.([A-Za-z_$][\w$]*)\s*(?:[+\-*/%]?=(?!=|>)|\+\+|--)/g,
   )) {
     const c = (writes[m[1]] ??= {});
     c[m[2]] = (c[m[2]] ?? 0) + 1;
@@ -56,25 +63,19 @@ export function analyzeFeatureEnvy(
   const ranked = Object.keys(accesses).sort(
     (a, b) => total(accesses[b]) - total(accesses[a]),
   );
+  const targets = (reported ?? "").split("|").map(s => s.split(":").at(-1)!.trim())
+    .filter(t => /^[\w$]+$/.test(t) && !/^(undefined|null|unknown)$/.test(t));
   const receiver =
-    ranked.find(
-      (r) =>
-        reported &&
-        (reported
-          .split("|")
-          .some((t) =>
-            (types[r.split(".").at(-1)!] ?? "")
-              .toLowerCase()
-              .includes(t.trim().toLowerCase()),
-          ) ||
-          reported.toLowerCase().includes(r.split(".").at(-1)!.toLowerCase()) ||
-          r.toLowerCase().includes(reported.toLowerCase())),
-    ) ??
+    ranked.find(r => {
+      const name = r.split(".").at(-1)!;
+      return targets.some(t => name.toLowerCase() === t.toLowerCase() ||
+        types[name]?.split(/\s*\|\s*/).includes(t));
+    }) ??
     ranked[0] ??
     null;
   const type =
-      types[receiver?.split(".").at(-1) ?? ""] ?? reported ?? "unknown",
-    value = [reported, type, receiver].join(" ").toLowerCase();
+      types[receiver?.split(".").at(-1) ?? ""] ?? targets[0] ?? "unknown",
+    value = type.toLowerCase();
   const ownership = [
     "appstorage",
     "localstorage",
@@ -82,19 +83,7 @@ export function analyzeFeatureEnvy(
     "storagev2",
   ].some((t) => value.includes(t))
     ? "global-state"
-    : [
-          "canvas",
-          "pixelmap",
-          "image",
-          "path",
-          "drawing",
-          "render",
-          "context2d",
-          "want",
-          "router",
-          "http",
-          "https",
-        ].some((t) => value.includes(t))
+    : /^(?:canvas(?:path|renderingcontext2d)?|pixelmap|image|path2d?|drawing|renderingcontext|want|router|https?|textinputattribute)$/i.test(type)
       ? "sdk-object"
       : /service|repository|http/.test(value)
         ? "service-object"

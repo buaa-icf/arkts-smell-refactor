@@ -3,10 +3,11 @@ import path from "node:path";
 import type { Json, CommandResult } from "../models.js";
 import { taskFromJson } from "../models.js";
 import { hash, isTest, readJson, readText, writeJson, writeText } from "../utils.js";
-import { freshCopy, syncProductionChanges } from "../workspace.js";
+import { freshCopy, isDevEcoToolOutput, syncProductionChanges } from "../workspace.js";
 import { relocateFrozenTestPlan } from "../test_plan.js";
 import { normalizeAgentPromptPaths } from "../gate.js";
 import { buildFailureReport } from "../runner.js";
+import { recordFailure } from "../repair_policy.js";
 import { buildRepairPrompt } from "../prompts.js";
 import { assertTaskOpen } from "./lifecycle.js";
 import {
@@ -108,7 +109,9 @@ export async function validateWorkspace(
       throw new BridgeError("CANDIDATE_CHANGED", "工作区的冻结基线或选测/风险材料已变化");
     const submitted = snapshot(edit),
       deleted = Object.keys(workspace.editBaseline).filter(name => !(name in submitted)),
-      changed = Object.keys(submitted).filter(name => submitted[name] !== workspace.editBaseline[name]);
+      changed = Object.keys(submitted).filter(name =>
+        submitted[name] !== workspace.editBaseline[name] &&
+        (name in workspace.editBaseline || !isDevEcoToolOutput(name)));
     if (deleted.length || changed.some(name => !allowedProduction(name)))
       throw new BridgeError("INVALID_INPUT", "编辑副本包含测试、配置、删除或其他非生产修改，未执行验收");
     if (!changed.length) throw new BridgeError("NO_CHANGES", "编辑副本没有生产修改，未执行验收");
@@ -120,7 +123,7 @@ export async function validateWorkspace(
     relocateFrozenTestPlan(workspaceTask, taskDir, workspaceStage, stage);
     // This writes only to this attempt's full validation copy, never the original project.
     const log = (text: string) => ctx.log(text + "\n");
-    const synced = syncProductionChanges(incoming, stage, log, log);
+    const synced = syncProductionChanges(incoming, stage, log, log, workspace.editBaseline);
     if (synced !== 0) throw new BridgeError("INVALID_INPUT", "无法接收外部生产修改（code=" + synced + "）");
     const frozenSource = snapshot(stage), attempt = workspace.validations;
     if (same(frozenSource, prepared.baselineFiles))
@@ -151,6 +154,8 @@ export async function validateWorkspace(
     let repairEligible = false, repairPromptFile: string | undefined;
     if (result.verdict === "FAIL" && failed && !terminal.some(step => step.status === "BLOCKED")) {
       const failure = buildFailureReport(taskDir, task, failed, attempt + 1);
+      workspace.failureHistory = recordFailure(failure, workspace.failureHistory, plan.maxRepeatedFailures);
+      if (failure.stopReason) result.repairStopReason = failure.stopReason;
       writeJson(path.join(taskDir, "failure-report.json"), failure);
       repairEligible = !!failure.repairable && workspace.validations < MAX_VALIDATIONS;
       if (repairEligible) {

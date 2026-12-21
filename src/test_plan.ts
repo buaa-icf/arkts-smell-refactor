@@ -24,6 +24,20 @@ import {
   testSupportFiles,
 } from "./test_interface.js";
 
+class TestPlanError extends Error {
+  constructor(readonly classification: string, message: string) { super(message); }
+}
+
+export function testPlanClassification(error: unknown): string {
+  if (error instanceof TestPlanError) return error.classification;
+  // Older frozen plans stored only String(error), sometimes wrapped again on relocation.
+  const message = String(error).replace(/^(?:Error: )+/, "");
+  if (message.startsWith("TEST_PLAN_STALE:")) return "TEST_PLAN_STALE";
+  if (/^No runnable (?:test files|local tests|instrument tests)\b/.test(message)) return "TEST_PLAN_NO_RUNNABLE_TESTS";
+  if (/^(?:Unknown test module|No module owns test target):/.test(message)) return "TEST_PLAN_MODULE_UNRESOLVED";
+  return "TEST_PLAN_ERROR";
+}
+
 /** Freeze test identity before the agent runs; do not expose test contents to it. */
 export function freezeTestPlan(taskDir: string, root: string): void {
   const file = path.join(taskDir, "baseline-test-plan.json");
@@ -62,6 +76,7 @@ export function freezeTestPlan(taskDir: string, root: string): void {
       sourceRoot: path.resolve(root),
       taskSha256: hash(path.join(taskDir, "task.json")),
       error: String(e),
+      classification: testPlanClassification(e),
     });
   }
 }
@@ -248,7 +263,7 @@ export function buildTestPlan(
       frozen.taskSha256 !== hash(path.join(taskDir, "task.json"))
     )
       throw new Error("TEST_PLAN_STALE: original task or source root changed");
-    if (frozen.error) throw new Error(frozen.error);
+    if (frozen.error) throw new TestPlanError(frozen.classification ?? testPlanClassification(frozen.error), frozen.error);
     for (const [file, digest] of Object.entries(frozen.testHashes ?? {})) {
       const absolute = path.resolve(root, file);
       if (
@@ -264,7 +279,7 @@ export function buildTestPlan(
     const owner = [...modules]
       .filter(([, r]) => within(p, r))
       .sort((a, b) => b[1].length - a[1].length)[0];
-    if (!owner) throw new Error(`No module owns test target: ${p}`);
+    if (!owner) throw new TestPlanError("TEST_PLAN_MODULE_UNRESOLVED", `No module owns test target: ${p}`);
     const set = affected.get(owner[0]) ?? new Set<string>();
     if (target) primaryModules.add(owner[0]);
     if (target || !primaryModules.has(owner[0])) set.add(p);
@@ -304,13 +319,13 @@ export function buildTestPlan(
     }
   } else if (module) {
     const name = module.replace(/@ohosTest$/, "");
-    if (!modules.has(name)) throw new Error(`Unknown test module: ${name}`);
+    if (!modules.has(name)) throw new TestPlanError("TEST_PLAN_MODULE_UNRESOLVED", `Unknown test module: ${name}`);
     affected.set(name, new Set());
   } else {
     const kind = mode === "test" ? "local" : "instrument";
     for (const [name, r] of modules)
       if (testFiles(r, kind).length) affected.set(name, new Set());
-    if (!affected.size) throw new Error(`No runnable ${kind} tests in project`);
+    if (!affected.size) throw new TestPlanError("TEST_PLAN_NO_RUNNABLE_TESTS", `No runnable ${kind} tests in project`);
   }
   const kinds =
       mode === "auto-test"
@@ -483,7 +498,7 @@ export function buildTestPlan(
         )
       )
     )
-      throw new Error(`No runnable test files in affected module: ${name}`);
+      throw new TestPlanError("TEST_PLAN_NO_RUNNABLE_TESTS", `No runnable test files in affected module: ${name}`);
   }
   if (frozen) {
     const frozenJobs: Json[] = [];
@@ -518,7 +533,7 @@ export function buildTestPlan(
     excludedTests.unshift(...(frozen.plan.excludedTests ?? []));
   }
   if (!jobs.length)
-    throw new Error("No runnable test files beyond SDK templates");
+    throw new TestPlanError("TEST_PLAN_NO_RUNNABLE_TESTS", "No runnable test files beyond SDK templates");
   return {
     schemaVersion: "1.0",
     mode,

@@ -1,5 +1,7 @@
 {
   "taskTimeoutSeconds": 1200,
+  "validationReserveSeconds": 180,
+  "maxRepeatedFailures": 2,
   "linterMode": "required",
   "maxRepairAttempts": 3,
   "refactorAgent": {
@@ -16,6 +18,8 @@
     ],
     "cwd": "{task_dir}",
     "timeoutSeconds": 1200,
+    "idleTimeoutSeconds": 300,
+    "maxIdleRetries": 1,
     "blockedOutputRegex": "GATE_BLOCKED|rate limit|service.*overloaded"
   },
   "repairAgent": {
@@ -33,7 +37,9 @@
       "{repair_prompt_file}"
     ],
     "cwd": "{task_dir}",
-    "timeoutSeconds": 1200,
+    "timeoutSeconds": 420,
+    "idleTimeoutSeconds": 300,
+    "maxIdleRetries": 1,
     "blockedOutputRegex": "GATE_BLOCKED|rate limit|service.*overloaded"
   },
   "gates": {

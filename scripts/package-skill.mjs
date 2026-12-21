@@ -214,27 +214,12 @@ function productionDependencies(runtime, rootPackage, lock) {
 
 function createZip(directory, archive) {
   if (process.platform === "win32") {
-    const powershell = path.join(
-      process.env.SystemRoot || "C:\\Windows",
-      "System32/WindowsPowerShell/v1.0/powershell.exe",
-    );
+    // Windows bsdtar handles dependency paths longer than the legacy
+    // PowerShell ZipFile API allows. Use the system binary, not GNU tar on PATH.
     return spawnSync(
-      powershell,
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:ARKTS_PACKAGE_DIRECTORY, $env:ARKTS_PACKAGE_ARCHIVE, [System.IO.Compression.CompressionLevel]::Optimal, $false, [System.Text.Encoding]::UTF8)",
-      ],
-      {
-        env: {
-          ...process.env,
-          ARKTS_PACKAGE_DIRECTORY: directory,
-          ARKTS_PACKAGE_ARCHIVE: archive,
-        },
-        encoding: "utf8",
-        windowsHide: true,
-      },
+      path.join(process.env.SystemRoot || "C:\\Windows", "System32/tar.exe"),
+      ["-a", "-cf", archive, "-C", directory, "--", ...fs.readdirSync(directory)],
+      { encoding: "utf8", windowsHide: true },
     );
   }
   return spawnSync("zip", ["-q", "-r", archive, "."], {
@@ -485,7 +470,7 @@ function build(args) {
     const zipped = createZip(payload, zipArchive);
     if (zipped.error || zipped.status !== 0)
       throw new Error(
-        `ZIP 归档失败（Windows 需要系统 PowerShell，其他平台需要 zip）：${zipped.error?.message || zipped.stderr}`,
+        `ZIP 归档失败（Windows 需要系统 tar.exe，其他平台需要 zip）：${zipped.error?.message || zipped.stderr}`,
       );
     for (const file of [tgzArchive, zipArchive]) {
       const archive = info(file);

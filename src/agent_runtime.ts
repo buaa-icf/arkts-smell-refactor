@@ -1,7 +1,10 @@
 import path from "node:path";
+import { existsSync } from "node:fs";
 import type { Json } from "./models.js";
 import { readText, writeJson } from "./utils.js";
 import { runCommand } from "./process.js";
+import { runWithIdleRecovery, type IdlePolicy } from "./agent_recovery.js";
+import type { watchAgent } from "./agent_progress.js";
 import { validationHandoff, FINAL_CHECK_DESCRIPTION, FINAL_CHECK_INSTRUCTION } from "./validation_handoff.js";
 
 export const POLICY_VERSION = "2026-11-06-cross-host-clone-evidence";
@@ -74,7 +77,7 @@ export function agentEnvironment(
 }
 export async function runAgent(
   deveco: string, taskDir: string, cwd: string, promptFile: string,
-  options: AgentOptions & { role: string; title?: string; formatOnly?: boolean; promptViaStdin?: boolean },
+  options: AgentOptions & { role: string; title?: string; formatOnly?: boolean; promptViaStdin?: boolean; idle?: IdlePolicy },
 ): Promise<number> {
   const model = resolveAgentModel(options.model), env = agentEnvironment(process.env, { ...options, model, cwd });
   const command = [deveco, "run", "-m", model];
@@ -101,20 +104,44 @@ export async function runAgent(
     reviewPacketAttached: options.role === "review" && path.basename(promptFile) === "review-agent-prompt.md",
     promptTransport: options.promptViaStdin ? "stdin" : "file",
   });
-  const observe = internalValidationAllowed(options.role, options.formatOnly) ? validationHandoff(path.resolve(cwd)) : null;
-  const handoff = new AbortController();
-  const result = await runCommand(command, {
-    cwd, env, stream: true, input: options.promptViaStdin ? readText(promptFile) : undefined,
-    signal: handoff.signal,
-    onStdoutLine: observe ? line => {
-      const check = observe(line);
-      if (check) handoff.abort(check);
-    } : undefined,
-  });
-  if (result.cancelled && handoff.signal.aborted && !result.error) {
-    console.log(JSON.stringify({ type: "internal_validation_handoff", role: options.role, check: handoff.signal.reason }));
-    return 0;
+  const editing = internalValidationAllowed(options.role, options.formatOnly);
+  // Only inject into the child CLI. Preserve user plugins and fall back to
+  // ordinary JSON progress on hosts that do not deliver delta events.
+  if (editing && options.idle && options.idle.seconds > 0) {
+    const plugin = new URL("./agent_stream_plugin.js", import.meta.url);
+    const config = JSON.parse(env.DEVECO_CONFIG_CONTENT!);
+    if (existsSync(plugin) && (config.plugin === undefined || Array.isArray(config.plugin))) {
+      const plugins = config.plugin ?? [];
+      if (!plugins.includes(plugin.href)) plugins.push(plugin.href);
+      env.DEVECO_CONFIG_CONTENT = JSON.stringify({ ...config, plugin: plugins });
+    }
   }
+  const launch = async (monitor?: ReturnType<typeof watchAgent>) => {
+    const observe = editing ? validationHandoff(path.resolve(cwd)) : null;
+    const handoff = new AbortController();
+    const run = await runCommand(command, {
+      cwd, env, stream: true, input: options.promptViaStdin ? readText(promptFile) : undefined,
+      signal: monitor ? AbortSignal.any([handoff.signal, monitor.signal]) : handoff.signal,
+      consumeStderrLine: monitor?.observeStream,
+      onStdoutLine: observe ? line => {
+        if (handoff.signal.aborted || monitor?.signal.aborted) return;
+        monitor?.observe(line);
+        const check = observe(line);
+        if (check) {
+          monitor?.stop();
+          handoff.abort(check);
+        }
+      } : undefined,
+    });
+    if (run.cancelled && handoff.signal.aborted && !run.error) {
+      console.log(JSON.stringify({ type: "internal_validation_handoff", role: options.role, check: handoff.signal.reason }));
+      return { ...run, code: 0 };
+    }
+    return run;
+  };
+  const result = editing && options.idle
+    ? await runWithIdleRecovery(taskDir, cwd, env, options.idle, launch)
+    : await launch();
   if (result.error) console.error(result.error);
   return result.code ?? 3;
 }

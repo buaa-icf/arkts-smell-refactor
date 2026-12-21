@@ -10,6 +10,7 @@ import {
   agentErrorOutput,
 } from "../src/runner.js";
 import { taskFromJson } from "../src/models.js";
+import { gateBlocker } from "../src/gate_blockers.js";
 import { readJson, readText, writeJson, writeText, now } from "../src/utils.js";
 import { fixture, setupTask, goodConfig, spec } from "./helpers.js";
 test("Dry Run 渲染六个步骤且不运行不存在的命令", async (t) => {
@@ -70,6 +71,9 @@ test("单例总期限终止进程并记录 TIMEOUT，而非等待单步超时", 
   assert.equal(r.verdict, "BLOCKED");
   assert.equal(r.timedOut, true);
   assert(readJson(path.join(dir, "result.json")).timedOut);
+  const failure = readJson(path.join(dir, "failure-report.json"));
+  assert.equal(failure.classification, "AGENT_TIMEOUT");
+  assert.equal(failure.stage, "refactor-agent");
 });
 test("语义 Review 失败进入定向修复，随后重新验证通过", async (t) => {
   const dir = setupTask(fixture(t)),
@@ -89,6 +93,7 @@ test("语义 Review 失败进入定向修复，随后重新验证通过", async 
     "SEMANTIC_REVIEW_FAILURE",
   );
   assert(fs.existsSync(path.join(dir, "repair-prompt-1.md")));
+  assert(!fs.existsSync(path.join(dir, "failure-report.json")));
 });
 
 test("格式修复后的语义 FAIL 保留问题并进入代码返修", async (t) => {
@@ -137,6 +142,7 @@ test("EPIPE 后的 PASS 文本只触发评审重试；持续异常保留候选�
     assert.equal(result.steps.find((s: any) => s.name === "review-agent").status, "BLOCKED");
     assert.equal(fs.existsSync(path.join(dir, "review.json")), false);
     assert.equal(fs.existsSync(path.join(dir, "review-retry-1.json")), recover);
+    if (!recover) assert.equal(readJson(path.join(dir, "failure-report.json")).classification, "REVIEW_EXECUTION_FAILURE");
   }
 });
 
@@ -219,7 +225,7 @@ test("异味持续失败最多三轮修复，修复基于已有修改继续", as
     "smell",
   );
 });
-test("修复 Agent 无有效改动可继续下一轮，而非第一轮失败立即退出", async (t) => {
+test("返修一次无改动可再试，连续两次无改动停止并保留未解决的门禁", async (t) => {
   const dir = setupTask(fixture(t)),
     c = goodConfig();
   c.gates!.smell = spec("process.exit(1)");
@@ -227,12 +233,180 @@ test("修复 Agent 无有效改动可继续下一轮，而非第一轮失败立�
     'console.log("未产生允许的生产代码修改"); process.exit(5)',
   );
   const r = await executePipeline(dir, c);
-  assert.equal(r.repairAttempts, 3);
+  assert.equal(r.repairAttempts, 2);
   assert.equal(r.verdict, "FAIL");
+  const report = readJson(path.join(dir, "failure-report.json"));
+  assert.equal(report.unresolvedGate.stage, "smell");
+  assert.equal(report.stopReason, "REPEATED_FAILURE");
+  assert.equal(report.repairable, false);
+  assert.equal(r.repairStopReason, report.stopReason);
+  assert(!fs.existsSync(path.join(dir, "repair-prompt-3.md")));
   assert.equal(
     readJson(path.join(dir, "failure-report-2.json")).classification,
     "NO_ALLOWED_PRODUCTION_CHANGE",
   );
+});
+test("087/096 Agent 无进展超时保留最后事件，重复事件和 stderr 不算新进展", async t => {
+  const dir = setupTask(fixture(t)), c = goodConfig();
+  c.refactorAgent = spec(`
+    const event = JSON.stringify({type:'step_start',part:{id:'same'}});
+    console.log(event);
+    setInterval(()=>{console.error("waiting"); console.log(event)}, 80);
+    setTimeout(()=>process.exit(1), 4500);
+  `, { idleTimeoutSeconds: 1.5, timeoutSeconds: 10, maxIdleRetries: 1 });
+  const r = await executePipeline(dir, c);
+  assert.equal(r.verdict, "BLOCKED");
+  assert.equal(r.timedOut, false);
+  assert.equal(r.steps[0].timeoutKind, "idle");
+  assert.equal(r.steps[0].agentProgress.events, 1);
+  assert.equal(r.steps[0].agentProgress.lastEvent, "step_start");
+  assert.equal(r.steps[0].agentProgress.idleAttempts, undefined);
+  assert.equal(readJson(path.join(dir, "failure-report.json")).classification, "AGENT_IDLE_TIMEOUT");
+  assert.match(readText(path.join(dir, "refactor-agent.log")), /IDLE_TIMEOUT/);
+});
+test("Agent 持续产生新工具事件时重置空闲计时器，步骤时限仍然生效", async t => {
+  const dir = setupTask(fixture(t)), c = goodConfig();
+  c.refactorAgent = spec(`
+    let n=0;
+    setInterval(()=>console.log(JSON.stringify({type:'tool_use',part:{id:String(n++),tool:'read',state:{status:'completed'}}})),100)
+  `, { idleTimeoutSeconds: 1.5, timeoutSeconds: 2.4 });
+  const r = await executePipeline(dir, c);
+  assert.equal(r.verdict, "BLOCKED");
+  assert.equal(r.steps[0].timeoutKind, "step");
+  assert.ok(r.steps[0].agentProgress.events > 1);
+  assert.equal(readJson(path.join(dir, "failure-report.json")).classification, "AGENT_TIMEOUT");
+});
+test("041/090 只剩预留时间不启动返修，不覆盖真实失败或消耗轮数", async t => {
+  const dir = setupTask(fixture(t)), c = goodConfig();
+  c.refactorAgent = null;
+  c.taskTimeoutSeconds = 1200;
+  c.validationReserveSeconds = 180;
+  c.gates!.smell = spec("process.exit(1)");
+  c.repairAgent = spec('require("fs").writeFileSync("started","yes")', { cwd: "{task_dir}" });
+  const r = await executePipeline(dir, c, false, undefined, now() - 1182);
+  assert.equal(r.verdict, "FAIL");
+  assert.equal(r.repairAttempts, 0);
+  assert.equal(r.repairStopReason, "VALIDATION_BUDGET_RESERVED");
+  assert(!fs.existsSync(path.join(dir, "started")));
+  const report = readJson(path.join(dir, "failure-report.json"));
+  assert.equal(report.stage, "smell");
+  assert.equal(report.stopReason, r.repairStopReason);
+});
+test("083 返修运行中触及复测预留边界，提前停止并保留原诊断", async t => {
+  const dir = setupTask(fixture(t)), c = goodConfig();
+  c.refactorAgent = null;
+  c.taskTimeoutSeconds = 20;
+  c.validationReserveSeconds = 16;
+  c.gates!.smell = spec("process.exit(1)");
+  c.repairAgent = spec("setTimeout(()=>process.exit(1), 6000)");
+  const r = await executePipeline(dir, c);
+  assert.equal(r.verdict, "BLOCKED");
+  assert.equal(r.timedOut, false);
+  assert.equal(r.repairAttempts, 1);
+  assert.equal(r.steps.at(-1).timeoutKind, "validation-reserve");
+  const report = readJson(path.join(dir, "failure-report.json"));
+  assert.equal(report.classification, "AGENT_TIMEOUT");
+  assert.equal(report.unresolvedGate.stage, "smell");
+  assert.match(report.summary, /预留/);
+});
+test("019 重复相同异味停止，不同诊断仍允许继续修复", async t => {
+  const dir = setupTask(fixture(t)), c = goodConfig();
+  c.gates!.smell = spec(`
+    const fs=require('fs');
+    const message=fs.existsSync('repair-prompt-1.md') && !fs.existsSync('repair-prompt-2.md')
+      ?'other method reads five fields':'copyContactFields reads five fields';
+    fs.writeFileSync('smell-after.json',JSON.stringify([{filePath:'Page.ets', message}]));
+    process.exit(1);
+  `, { cwd: "{task_dir}" });
+  const r = await executePipeline(dir, c);
+  assert.equal(r.verdict, "FAIL");
+  assert.equal(r.repairAttempts, 2);
+  const report = readJson(path.join(dir, "failure-report.json"));
+  assert.equal(report.classification, "SMELL_REMAINS_OR_MOVED");
+  assert.equal(report.stopReason, "REPEATED_FAILURE");
+  assert.match(report.issues[0].reason, /copyContactFields/);
+});
+test("重复越界忽略文件顺序，关闭重复限制后仍受返修轮数上限约束", async t => {
+  for (const limit of [2, 0]) {
+    const dir = setupTask(fixture(t)), c = goodConfig();
+    c.maxRepeatedFailures = limit;
+    c.gates!.smell = spec("process.exit(1)");
+    c.repairAgent = spec(`
+      const fs = require('fs'), n = fs.readdirSync('.').filter(f=>/^repair-prompt-/.test(f)).length;
+      const files = ['config.json', 'module.json5'];
+      fs.writeFileSync('agent-change-attempt-refactor-workspace-repair-prompt-'+n+'.json',
+        JSON.stringify({rejectedFiles:n===2?files.reverse():files}));
+      process.exit(4);
+    `, { cwd: "{task_dir}" });
+    const result = await executePipeline(dir, c);
+    assert.equal(result.repairAttempts, limit || 3);
+    assert.equal(result.repairStopReason, limit ? "REPEATED_FAILURE" : undefined);
+    assert.equal(result.verdict, "FAIL");
+    const report = readJson(path.join(dir, "failure-report.json"));
+    assert.equal(report.classification, "MODIFICATION_BOUNDARY_VIOLATION");
+    assert.equal(report.unresolvedGate.stage, "smell");
+  }
+});
+test("083 返修超时不借用旧轮次越界，也不把阻塞标成可修复", t => {
+  const dir = setupTask(fixture(t));
+  const first = path.join(dir, "agent-change-attempt-refactor-workspace-repair-prompt-1.json");
+  writeJson(first, { rejectedFiles: ["old.ets (deleted)"] });
+  const step = { name: "repair-agent-2", duration_seconds: 138 };
+  const report = buildAgentFailureReport(dir, { ...step, status: "BLOCKED", reason: "单条异味总执行时间超过限制" }, 3);
+  assert.equal(report.classification, "AGENT_TIMEOUT");
+  assert.equal(report.repairable, false);
+  assert.deepEqual(report.rejectedFiles, []);
+  assert.match(report.summary, /总执行时间/);
+  const second = path.join(dir, "agent-change-attempt-refactor-workspace-repair-prompt-2.json");
+  writeJson(second, { rejectedFiles: ["current.json"] });
+  fs.utimesSync(first, new Date(), new Date(Date.now() + 10000));
+  const current = buildAgentFailureReport(dir, { ...step, status: "FAIL", exit_code: 4 }, 3);
+  assert.deepEqual(current.rejectedFiles, ["current.json"]);
+  assert.equal(current.classification, "MODIFICATION_BOUNDARY_VIOLATION");
+  const initial = buildAgentFailureReport(dir, { ...step, name: "refactor-agent", status: "FAIL", exit_code: 1 }, 0);
+  assert.equal(initial.stage, "refactor-agent");
+  assert.equal(initial.classification, "AGENT_EXECUTION_FAILURE");
+});
+test("回写冲突阻断流水线，过期的同名变更记录不能污染下一次运行", async t => {
+  const dir = setupTask(fixture(t)), c = goodConfig();
+  const file = "agent-change-attempt-refactor-workspace.json";
+  c.refactorAgent = spec(`require("fs").writeFileSync("${file}", JSON.stringify({ conflictingFiles: ["Page.ets"] })); process.exit(6)`, { cwd: "{task_dir}" });
+  const result = await executePipeline(dir, c);
+  assert.equal(result.verdict, "BLOCKED");
+  const failure = readJson(path.join(dir, "failure-report.json"));
+  assert.equal(failure.classification, "WORKSPACE_CONFLICT");
+  assert.equal(failure.repairable, false);
+  assert.deepEqual(failure.conflictingFiles, ["Page.ets"]);
+  writeJson(path.join(dir, file), { rejectedFiles: ["stale"] });
+  c.refactorAgent = spec("process.exit(4)");
+  await executePipeline(dir, c);
+  assert.equal(readJson(path.join(dir, "failure-report.json")).classification, "AGENT_EXECUTION_FAILURE");
+});
+test("最后一次门禁失败覆盖旧报告，返修未回写时保留原始诊断", async t => {
+  const dir = setupTask(fixture(t)), c = goodConfig();
+  c.maxRepairAttempts = 2;
+  c.gates!.smell = spec("process.exit(1)");
+  writeJson(path.join(dir, "smell-after.json"), [{ filePath: "Page.ets", message: "remaining-feature-envy" }]);
+  c.repairAgent = spec('if (!require("fs").existsSync("repair-prompt-2.md")) process.exit(5)', { cwd: "{task_dir}" });
+  const result = await executePipeline(dir, c);
+  assert.equal(result.verdict, "FAIL");
+  assert.match(readText(path.join(dir, "repair-prompt-2.md")), /remaining-feature-envy/);
+  const final = readJson(path.join(dir, "failure-report.json"));
+  assert.equal(final.stage, "smell");
+  assert.equal(final.attempt, 3);
+});
+test("修复后门禁阻塞时只报告本轮阻塞，保留首轮诊断供审计", async t => {
+  const dir = setupTask(fixture(t)), c = goodConfig();
+  c.gates!.smell = spec('if (!require("fs").existsSync("repaired")) process.exit(1)', { cwd: "{task_dir}" });
+  c.repairAgent = spec('require("fs").writeFileSync("repaired","x")', { cwd: "{task_dir}" });
+  c.gates!.test = spec("setInterval(()=>{},1000)", { timeoutSeconds: 0.3 });
+  const result = await executePipeline(dir, c);
+  assert.equal(result.verdict, "BLOCKED");
+  const failure = readJson(path.join(dir, "failure-report.json"));
+  assert.equal(failure.step, "test-repair-1");
+  assert.equal(failure.classification, "TEST_GATE_TIMEOUT");
+  assert.equal(failure.repairable, false);
+  assert.equal(readJson(path.join(dir, "failure-report-1.json")).stage, "smell");
 });
 test("环境错误 BLOCKED 不进入生产修复", async (t) => {
   const dir = setupTask(fixture(t)),
@@ -244,6 +418,7 @@ test("环境错误 BLOCKED 不进入生产修复", async (t) => {
   const r = await executePipeline(dir, c);
   assert.equal(r.verdict, "BLOCKED");
   assert.equal(r.repairAttempts, 0);
+  assert.equal(readJson(path.join(dir, "failure-report.json")).classification, "SIGNING_UNAVAILABLE");
 });
 test("Linter skip 是明确豁免，其他门禁仍须通过", async (t) => {
   const dir = setupTask(fixture(t)),
@@ -277,6 +452,8 @@ for (const output of [
     const r = await executePipeline(dir, c);
     assert.equal(r.verdict, "BLOCKED");
     assert.equal(r.repairAttempts, 0);
+    assert.equal(readJson(path.join(dir, "failure-report.json")).classification,
+      output.includes("UNCERTAIN") ? "REVIEW_UNCERTAIN" : "REVIEW_OUTPUT_INVALID");
   });
 test("解析多行 JSON 和 JSONL 内嵌中文评审", (t) => {
   const dir = fixture(t),
@@ -391,4 +568,54 @@ test("失败分析不读取旧轮次或验证副本共享测试报告", (t) => {
   );
   assert.equal(failure.repairable, false);
   assert.equal(failure.logTail, "");
+});
+
+test("评审缺证据时保留具体缺口和问题，不进入生产代码返修", async t => {
+  const dir = setupTask(fixture(t)), config = goodConfig();
+  const review = { verdict: "UNCERTAIN", summary: "无法确认跨包契约", missingEvidence: ["外部接口约束"],
+    issues: [{ category: "contract", reason: "外部接口缺少契约说明" }] };
+  config.reviewAgent = spec("console.log(" + JSON.stringify(JSON.stringify(review)) + ")");
+  const result = await executePipeline(dir, config);
+  const failure = readJson(path.join(dir, "failure-report.json"));
+  assert.equal(result.verdict, "BLOCKED");
+  assert.equal(result.repairAttempts, 0);
+  assert.equal(failure.classification, "REVIEW_CONTEXT_INCOMPLETE");
+  assert.equal(failure.summary, review.summary);
+  assert.deepEqual(failure.issues, review.issues);
+  assert.deepEqual(failure.missingEvidence, review.missingEvidence);
+});
+
+test("阻塞分类使用本轮选测、任务与签名证据，旧报告和未知阻塞不冒充根因", async t => {
+  for (const [report, expected] of [
+    [{ classification: "TEST_PLAN_NO_RUNNABLE_TESTS", reason: "no suites", jobs: [] }, "TEST_PLAN_NO_RUNNABLE_TESTS"],
+    [{ jobs: [{status: "BLOCKED", classification: "DEVICE_ABI_MISMATCH", reason: "bad ABI"}] }, "DEVICE_ABI_MISMATCH"],
+    [{ classification: "SIGNING_UNAVAILABLE", reasonCode: "SIGNING_CANDIDATES_REJECTED" }, "SIGNING_UNAVAILABLE"],
+    [null, "TEST_GATE_BLOCKED"],
+  ] as const) {
+    const dir = setupTask(fixture(t)), config = goodConfig();
+    writeJson(path.join(dir, "test-results.json"), { status: "BLOCKED", classification: "TEST_PHASE_TIMEOUT" });
+    const save = report ? "require('fs').writeFileSync('test-results.json'," +
+      JSON.stringify(JSON.stringify({ status: "BLOCKED", ...report })) + ");" : "";
+    config.gates!.test = spec(save + "console.error('TEST_GATE_BLOCKED: stopped'); process.exitCode=3",
+      { cwd: "{task_dir}", blockedOutputRegex: "GATE_BLOCKED" });
+    const result = await executePipeline(dir, config), failure = readJson(path.join(dir, "failure-report.json"));
+    assert.equal(result.verdict, "BLOCKED");
+    assert.equal(failure.classification, expected);
+    assert.equal(result.classification, expected);
+    assert.equal(failure.repairable, false);
+    if (expected === "SIGNING_UNAVAILABLE") assert.equal(failure.reasonCode, "SIGNING_CANDIDATES_REJECTED");
+    if (expected === "DEVICE_ABI_MISMATCH") assert.equal(failure.summary, "bad ABI");
+  }
+});
+
+test("按当前门禁标记和服务错误分类，不用项目名或样本内容识别阻塞", () => {
+  for (const [step, marker, expected] of [
+    ["linter-repair-2", "LINTER_GATE_BLOCKED", "LINTER_GATE_BLOCKED"],
+    ["smell", "SMELL_GATE_BLOCKED", "SMELL_GATE_BLOCKED"],
+    ["build", "BUILD_GATE_BLOCKED", "BUILD_GATE_BLOCKED"],
+    ["review-agent", "REVIEW_PACKET_BLOCKED", "REVIEW_PACKET_BLOCKED"],
+    ["review-agent-retry-1", "rate limit", "MODEL_SERVICE_UNAVAILABLE"],
+    ["refactor-agent", "ECONNRESET", "NETWORK_UNAVAILABLE"],
+    ["build", "custom message", "GATE_BLOCKED"],
+  ]) assert.equal(gateBlocker(step, marker + ": detail", marker).classification, expected);
 });

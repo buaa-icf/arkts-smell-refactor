@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DEFAULT_LIMITS, PACKET_VERSION, prepareReviewPrompt } from "../src/review_packet.js";
 import { buildReviewPrompt } from "../src/prompts.js";
+import { prepareReviewMaterials } from "../src/workspace.js";
 import { readJson, readText, writeJson, writeText } from "../src/utils.js";
 import { fixture, task } from "./helpers.js";
 function taskDir(root: string, options: { gates?: unknown; files?: string[] } = {}): string {
@@ -191,4 +192,66 @@ test("短文案报告超出附件限制时保存真实文件供定向读取", (t
   const entry = readJson(path.join(dir, "review-packet.json")).evidence.find((e: any) => e.path === "review-literals.json");
   assert.equal(entry.inline, false);
   assert.equal(readJson(path.join(dir, entry.path)).files[0].missingValueCount, 1);
+});
+
+test("评审收集变更前后和传递依赖的资源，保留模块、限定词和循环别名", t => {
+  const root = fixture(t), source = path.join(root, "app"), file = "feature/src/main/ets/Page.ets";
+  const dir = taskDir(root, { files: [file] });
+  writeText(path.join(dir, "baseline-production", file), "Text($r('app.string.old'))");
+  writeText(path.join(source, file), [
+    "import { helper } from './Helper';",
+    'Text($r( /* desc */ "app.string.caption", count))',
+    "Color($r('app.color.accent'))",
+    "const sample = \"$r('app.string.ignored')\"; // $r('app.string.ignored')",
+    "const computed = $r('app.string.' + variable);",
+    "const sys = $r('sys.float.external');",
+  ].join("\n"));
+  writeText(path.join(source, "feature/src/main/ets/Helper.ets"), "export { helper } from './Nested';");
+  writeText(path.join(source, "feature/src/main/ets/Nested.ets"), "export const helper = $r('app.float.spacing');");
+  writeText(path.join(source, "AppScope/resources/base/element/definitions.json5"),
+    "{string:[{name:'old',value:'before'},{name:'caption',value:'hello'},{name:'ignored',value:'PRIVATE'}],float:[{name:'spacing',value:'1vp'}]}");
+  const colors = "feature/src/main/resources/dark/element/theme.json";
+  writeJson(path.join(source, colors), { color: [{ name: "accent", value: "$color:alias" }, { name: "alias", value: "$color:accent" }] });
+  writeJson(path.join(source, "lib/src/main/resources/base/element/other.json"), { color: [{name:"accent",value:"#01ABEF"}] });
+  for (const folder of ["src/ohosTest/resources", "src/test/resources", "oh_modules/foo/src/main/resources"])
+    writeJson(path.join(source, folder, "base/element/other.json"), { color: [{name:"accent",value:"PRIVATE"}] });
+  prepareReviewMaterials(dir, source, [file]);
+  const report = readJson(path.join(dir, "review-resources.json"));
+  assert.deepEqual(report.references.filter((r: any) => !r.key).map((r: any) => r.line), [5]);
+  assert.deepEqual(report.system, ["sys.float.external"]);
+  assert.deepEqual(report.unresolved, []);
+  assert.equal(report.references.at(-1).side, "dependency");
+  assert.equal(report.definitions.filter((d: any) => d.key === "app.color.accent").length, 2);
+  assert.equal(report.definitions.find((d: any) => d.key === "app.color.alias").qualifier, "dark");
+  const prompt = readText(prepareReviewPrompt(dir, path.join(dir, "review-prompt.md")));
+  for (const value of ["#01ABEF", "before", "hello", "1vp", colors]) assert.ok(prompt.includes(value));
+  assert.doesNotMatch(prompt, /PRIVATE/);
+  writeText(path.join(source, file), "Text('done')");
+  prepareReviewMaterials(dir, source, [file]);
+  assert.deepEqual(readJson(path.join(dir, "review-resources.json")).definitions.map((d: any) => d.key), ["app.string.old"]);
+});
+
+test("评审区分已修改资源的前后定义，二进制仅提供摘要，越界名称不读取文件", t => {
+  const root = fixture(t), source = path.join(root, "app"), file = "entry/src/main/ets/Page.ets";
+  const dir = taskDir(root), res = "entry/src/main/resources/", element = res + "base/element/fonts.json";
+  writeText(path.join(source, file), [
+    "$r('app.float.size'); $r('app.media.logo'); $rawfile('icons/icon.bin')",
+    "$rawfile('../../secret'); $r('app.string.absent')",
+  ].join("\n"));
+  for (const [folder, value] of [[source, "12fp"], [path.join(dir, "baseline-production"), "24fp"]])
+    writeJson(path.join(folder, element), { float: [{ name: "size", value }] });
+  writeText(path.join(source, res, "base/element/broken.json"), "{");
+  for (const name of ["base/media/logo.png", "rawfile/icons/icon.bin"])
+    writeText(path.join(source, res, name), "binary-secret");
+  prepareReviewMaterials(dir, source, [file], [element]);
+  const report = readJson(path.join(dir, "review-resources.json"));
+  assert.deepEqual(report.definitions.filter((d: any) => d.entry).map((d: any) => [d.side, d.entry.value]),
+    [["baseline", "24fp"], ["current", "12fp"]]);
+  assert.equal(report.definitions.filter((d: any) => d.sha256?.length === 64).length, 2);
+  assert.doesNotMatch(JSON.stringify(report), /binary-secret/);
+  assert.deepEqual(report.unresolved, ["rawfile:../../secret", "app.string.absent"]);
+  assert.deepEqual(report.incomplete, [res + "base/element/broken.json"]);
+  prepareReviewPrompt(dir, path.join(dir, "review-prompt.md"), { ...DEFAULT_LIMITS, json: 80 });
+  const ev = readJson(path.join(dir, "review-packet.json")).evidence.find((e: any) => e.path === "review-resources.json");
+  assert.equal(ev.inline, false);
 });

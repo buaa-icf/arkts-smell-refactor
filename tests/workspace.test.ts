@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   freshCopy,
+  refreshValidationCopy,
   syncProductionChanges,
   changedCurrentLines,
   prepareReviewMaterials,
@@ -82,6 +83,60 @@ test("TD.52 HomeGraph 缓存不参与回写和删除判定，其他配置边界�
   writeText(path.join(mirror, "feature/src/main/ets/Page.ets"), "must not sync");
   assert.equal(syncProductionChanges(mirror, p.source), 4);
   assert.equal(readText(p.target).trimEnd(), "modified");
+});
+test("DevEco 长输出分片只记入丢弃清单，首次重构和返修都能回写源码", (t) => {
+  const p = makeProject(fixture(t)),
+    page = "feature/src/main/ets/Page.ets",
+    artifacts = [
+      ".deveco/.gitignore",
+      ".deveco/tool-output/.gitignore",
+      ".deveco/tool-output/out_example/_meta/full.txt",
+      ".deveco/tool-output/out_example/_meta/index.json",
+      ".deveco/tool-output/out_example/s0.txt",
+      ".deveco/tool-output/out_other/s59.txt",
+    ];
+  for (const name of ["refactor-workspace", "refactor-workspace-repair-prompt-1"]) {
+    const mirror = path.join(p.taskDir, name);
+    freshCopy(p.source, mirror, true);
+    writeText(path.join(mirror, page), name);
+    for (const file of artifacts) writeText(path.join(mirror, file), "tool output");
+    assert.equal(syncProductionChanges(mirror, p.source), 0);
+    assert.equal(readText(p.target).trimEnd(), name);
+    assert(!fs.existsSync(path.join(p.source, ".deveco")));
+    const attempt = readJson(path.join(p.taskDir, `agent-change-attempt-${name}.json`));
+    assert.deepEqual(attempt.rejectedFiles, []);
+    assert.deepEqual(attempt.discardedValidationFiles.sort(), [...artifacts].sort());
+    assert.deepEqual(readJson(path.join(p.taskDir, "refactor-changes.json")).changedProductionFiles, [page]);
+  }
+});
+test("只生成 DevEco 工具文件时仍判定没有生产修改", (t) => {
+  const p = makeProject(fixture(t)), mirror = path.join(p.taskDir, "mirror");
+  freshCopy(p.source, mirror, true);
+  writeText(path.join(mirror, ".deveco/tool-output/out_example/s0.txt"), "output");
+  assert.equal(syncProductionChanges(mirror, p.source), 5);
+  assert(!fs.existsSync(path.join(p.source, ".deveco")));
+});
+test("DevEco 输出不能掩盖已有配置修改、相似目录或生产删除", (t) => {
+  const p = makeProject(fixture(t)), mirror = path.join(p.taskDir, "mirror"),
+    before = hash(p.target), removed = "feature/src/main/ets/Helper.ets";
+  writeText(path.join(p.source, removed), "helper");
+  writeText(path.join(p.source, ".deveco/.gitignore"), "original");
+  freshCopy(p.source, mirror, true);
+  writeText(path.join(mirror, "feature/src/main/ets/Page.ets"), "must not sync");
+  writeText(path.join(mirror, ".deveco/tool-output/out_example/s0.txt"), "output");
+  const unauthorized = [
+    ".deveco/.gitignore",
+    ".deveco/settings.json",
+    ".deveco/tool-output-backup/s0.txt",
+    "feature/.deveco/tool-output/out_example/s0.txt",
+  ];
+  for (const file of unauthorized) writeText(path.join(mirror, file), "changed");
+  fs.unlinkSync(path.join(mirror, removed));
+  assert.equal(syncProductionChanges(mirror, p.source), 4);
+  const attempt = readJson(path.join(p.taskDir, "agent-change-attempt-mirror.json"));
+  assert.deepEqual(attempt.rejectedFiles.sort(), [...unauthorized, removed + " (deleted)"].sort());
+  assert.equal(hash(p.target), before);
+  assert.equal(readText(path.join(p.source, ".deveco/.gitignore")).trimEnd(), "original");
 });
 test("拒绝副本嵌套在原工程，避免递归复制或删除", (t) => {
   const root = fixture(t),
@@ -167,6 +222,136 @@ test("新增文件跨 Loop 仍算新增，不能把上一轮内容伪装原始�
       path.join(p.taskDir, "refactor-changes.json"),
     ).newProductionFiles.includes("feature/src/main/ets/Helper.ets"),
   );
+});
+test("三方回写保留用户独立修改、新增和删除的文件", (t) => {
+  const p = makeProject(fixture(t)), mirror = path.join(p.taskDir, "refactor-workspace");
+  const other = path.join(p.source, "feature/src/main/ets/Other.ets");
+  const removed = path.join(p.source, "feature/src/main/ets/Removed.ets");
+  writeText(other, "before");
+  writeText(removed, "before");
+  freshCopy(p.source, mirror, true);
+  writeText(other, "user");
+  fs.unlinkSync(removed);
+  writeText(path.join(p.source, "feature/src/main/ets/User.ets"), "user");
+  writeText(path.join(mirror, "feature/src/main/ets/Page.ets"), "agent");
+  assert.equal(syncProductionChanges(mirror, p.source), 0);
+  assert.equal(readText(other).trim(), "user");
+  assert(!fs.existsSync(removed));
+  assert.equal(readText(p.target).trim(), "agent");
+  assert.deepEqual(readJson(path.join(p.taskDir, "refactor-changes.json")).changedProductionFiles,
+    ["feature/src/main/ets/Page.ets"]);
+});
+test("复用镜像时只更新已回写文件的基线，保留格式差异并识别后续并发修改", (t) => {
+  const p = makeProject(fixture(t)), mirror = path.join(p.taskDir, "refactor-workspace");
+  const page = path.join(mirror, "feature/src/main/ets/Page.ets");
+  const other = "feature/src/main/ets/Other.ets", live = path.join(p.source, other);
+  fs.writeFileSync(p.target, "original\r\n");
+  writeText(live, "before");
+  freshCopy(p.source, mirror, true);
+  writeText(live, "user");
+  fs.writeFileSync(page, "first\n");
+  assert.equal(syncProductionChanges(mirror, p.source), 0);
+  assert.equal(fs.readFileSync(p.target, "utf8"), "first\r\n");
+  assert.equal(syncProductionChanges(mirror, p.source), 5);
+  fs.writeFileSync(page, "second\n");
+  assert.equal(syncProductionChanges(mirror, p.source), 0);
+  writeText(path.join(mirror, other), "agent");
+  assert.equal(syncProductionChanges(mirror, p.source), 6);
+  assert.equal(readText(live).trim(), "user");
+  assert.equal(fs.readFileSync(p.target, "utf8"), "second\r\n");
+  writeText(p.target, "user later");
+  fs.writeFileSync(page, "third\n");
+  assert.equal(syncProductionChanges(mirror, p.source), 6);
+  assert.equal(readText(p.target).trim(), "user later");
+  assert.deepEqual(readJson(path.join(p.taskDir, "agent-change-attempt-refactor-workspace.json")).conflictingFiles.sort(),
+    [other, "feature/src/main/ets/Page.ets"]);
+});
+test("三方回写在覆盖用户修改、恢复用户删除或同名新增前拒绝整批", (t) => {
+  for (const mode of ["edit", "delete", "add"]) {
+    const p = makeProject(fixture(t)), mirror = path.join(p.taskDir, "refactor-workspace");
+    const target = "feature/src/main/ets/Z.ets", live = path.join(p.source, target);
+    if (mode !== "add") writeText(live, "before");
+    freshCopy(p.source, mirror, true);
+    const original = hash(p.target);
+    writeText(path.join(mirror, "feature/src/main/ets/Page.ets"), "must not sync");
+    writeText(path.join(mirror, target), "agent");
+    if (mode === "delete") fs.unlinkSync(live);
+    else writeText(live, "user");
+    assert.equal(syncProductionChanges(mirror, p.source), 6);
+    assert.equal(hash(p.target), original);
+    if (mode === "delete") assert(!fs.existsSync(live));
+    else assert.equal(readText(live).trim(), "user");
+    assert.deepEqual(readJson(path.join(p.taskDir, "agent-change-attempt-refactor-workspace.json")).conflictingFiles, [target]);
+    assert(!fs.existsSync(path.join(p.taskDir, "refactor-changes.json")));
+  }
+});
+test("三方回写期间用户再次保存，回滚已写文件且不覆盖用户编辑", (t) => {
+  const p = makeProject(fixture(t)), mirror = path.join(p.taskDir, "refactor-workspace");
+  const other = "feature/src/main/ets/Other.ets", second = path.join(p.source, other);
+  writeText(second, "original");
+  freshCopy(p.source, mirror, true);
+  for (const file of [other, "feature/src/main/ets/Page.ets"]) writeText(path.join(mirror, file), "agent");
+  const rename = fs.renameSync;
+  let saved = "";
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    rename(from, to);
+    if (!saved && (to === p.target || to === second)) {
+      saved = to === p.target ? second : p.target;
+      writeText(saved, "user");
+    }
+  });
+  const before = new Map([p.target, second].map(file => [file, readText(file)]));
+  assert.equal(syncProductionChanges(mirror, p.source), 6);
+  assert.equal(readText(saved).trim(), "user");
+  for (const [file, text] of before) if (file !== saved) assert.equal(readText(file), text);
+  assert(!fs.existsSync(path.join(p.taskDir, "refactor-changes.json")));
+});
+test("返修可撤销本任务新增的源码和资源，清除评审及变更清单中的旧文件", (t) => {
+  const p = makeProject(fixture(t)), first = path.join(p.taskDir, "refactor-workspace"),
+    repair = path.join(p.taskDir, "refactor-workspace-repair-prompt-1");
+  const page = "feature/src/main/ets/Page.ets", helper = "feature/src/main/ets/Helper.ets",
+    resource = "feature/src/main/resources/rawfile/new.txt";
+  freshCopy(p.source, first, true);
+  for (const r of [page, helper, resource]) writeText(path.join(first, r), "first");
+  assert.equal(syncProductionChanges(first, p.source), 0);
+  const validation = path.join(p.taskDir, "validation");
+  refreshValidationCopy(p.source, validation, p.taskDir);
+  assert(fs.existsSync(path.join(validation, helper)));
+  freshCopy(p.source, repair, true);
+  for (const r of [helper, resource]) fs.unlinkSync(path.join(repair, r));
+  writeText(path.join(repair, page), "repaired");
+  assert.equal(syncProductionChanges(repair, p.source), 0);
+  const changes = readJson(path.join(p.taskDir, "refactor-changes.json"));
+  assert.deepEqual(changes.changedProductionFiles, [page]);
+  assert.deepEqual(changes.newProductionFiles, []);
+  assert.deepEqual(changes.changedProductionResources, []);
+  assert.deepEqual(changes.productionResourceManifest, []);
+  refreshValidationCopy(p.source, validation, p.taskDir);
+  for (const r of [helper, resource]) {
+    assert(!fs.existsSync(path.join(validation, r)));
+    assert(!fs.existsSync(path.join(p.source, r)));
+    assert(!fs.existsSync(path.join(p.taskDir, "current-production", r)));
+    assert(!readText(path.join(p.taskDir, "review-diff.patch")).includes(r));
+  }
+  assert.equal(readText(p.target).trim(), "repaired");
+});
+test("返修不能撤销被用户接管的新增文件，也不能夹带原始文件删除", (t) => {
+  for (const mode of ["before", "during", "original"]) {
+    const p = makeProject(fixture(t)), first = path.join(p.taskDir, "refactor-workspace"),
+      repair = path.join(p.taskDir, "refactor-workspace-repair-prompt-1");
+    const helper = "feature/src/main/ets/Helper.ets", live = path.join(p.source, helper);
+    freshCopy(p.source, first, true);
+    writeText(path.join(first, helper), "created");
+    assert.equal(syncProductionChanges(first, p.source), 0);
+    if (mode === "before") writeText(live, "user");
+    freshCopy(p.source, repair, true);
+    if (mode === "during") writeText(live, "user");
+    if (mode === "original") fs.unlinkSync(path.join(repair, "feature/src/main/ets/Page.ets"));
+    fs.unlinkSync(path.join(repair, helper));
+    assert.equal(syncProductionChanges(repair, p.source), mode === "original" ? 4 : 6);
+    assert.equal(readText(live).trim(), mode === "original" ? "created" : "user");
+    assert(fs.existsSync(p.target));
+  }
 });
 test("Review 材料包含二级依赖、本地包入口和末端实现", (t) => {
   const p = makeProject(fixture(t));

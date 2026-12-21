@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { buildTestPlan, isSdkTemplateTest } from "../src/test_plan.js";
+import { buildTestPlan, freezeTestPlan, isSdkTemplateTest, testPlanClassification } from "../src/test_plan.js";
+import { hvigorGate } from "../src/gate.js";
 import {
   resultEvidence,
   runTestPlan,
@@ -87,6 +88,22 @@ test("原目标只有模板测试不能算通过；显式设备测试仍运行�
       .kind,
     "instrument",
   );
+});
+test("冻结选测失败保留原因码，旧快照也能区分缺测试、过期和配置错误", async t => {
+  const p = makeProject(fixture(t));
+  writeText(suite(p.source, "local", "Template"), sdkTemplate());
+  freezeTestPlan(p.taskDir, p.source);
+  const file = path.join(p.taskDir, "baseline-test-plan.json"), plan = readJson(file);
+  assert.equal(plan.classification, "TEST_PLAN_NO_RUNNABLE_TESTS");
+  for (const legacy of [false, true]) {
+    if (legacy) { delete plan.classification; writeJson(file, plan); }
+    assert.equal(await hvigorGate(p.taskDir, p.source, "unused", undefined, "auto-test"), 3);
+    const state = readJson(path.join(p.taskDir, "test-results.json"));
+    assert.equal(state.classification, "TEST_PLAN_NO_RUNNABLE_TESTS");
+    assert.match(state.reason, /featureName/);
+  }
+  assert.equal(testPlanClassification(new Error("TEST_PLAN_STALE: original test changed")), "TEST_PLAN_STALE");
+  assert.equal(testPlanClassification(new Error("bad module config")), "TEST_PLAN_ERROR");
 });
 for (const [label, output, expected] of [
   [
@@ -393,6 +410,26 @@ for (const deviceMarker of [false, true])
       deviceMarker ? 0 : 3,
     );
   });
+test("无签名设备测试必须同时取得产物选择、安装和本轮设备执行证据", async t => {
+  const p = makeProject(fixture(t));
+  suite(p.source, "instrument");
+  const plan = buildTestPlan(p.taskDir, p.source);
+  const artifacts = path.join(p.source, "feature/.test/default/intermediates/ohosTest/coverage_data");
+  const script = path.join(p.source, "fake-hvigor.cjs");
+  writeText(script, `
+    const fs = require("node:fs");
+    fs.mkdirSync(${JSON.stringify(artifacts)}, {recursive:true});
+    if (process.env.SELECTED) console.log("EMULATOR_UNSIGNED_OUTPUTS");
+    if (process.env.INSTALLED) console.log("> hvigor Finished install haps");
+    if (process.env.EXECUTED) fs.writeFileSync(${JSON.stringify(path.join(artifacts, "coverage.log"))},
+      "OHOS_REPORT_RESULT: done\\nTestFinished-ResultCode: 0");
+    fs.writeFileSync(${JSON.stringify(path.join(artifacts, "test_result.txt"))}, ${JSON.stringify(success())});
+  `);
+  for (const [SELECTED, INSTALLED, EXECUTED] of [["1", "1", "1"], ["1", "1", ""], ["", "1", "1"], ["1", "", "1"]])
+    assert.equal(await runTestPlan(p.taskDir, p.source, plan, [process.execPath, script],
+      process.env, undefined, { ...process.env, SELECTED, INSTALLED, EXECUTED }),
+      SELECTED && INSTALLED && EXECUTED ? 0 : 3);
+});
 test("Local Test 要求新报告，证据存入本轮独立目录", async (t) => {
   const p = makeProject(fixture(t));
   suite(p.source, "local");

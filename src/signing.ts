@@ -5,6 +5,7 @@ import { X509Certificate } from "node:crypto";
 import type { Json } from "./models.js";
 import { runCommand, which } from "./process.js";
 import { resolveHdc } from "./device_tools.js";
+import { identifyEmulator } from "./emulator_unsigned.js";
 import { isFile, readJson5, walk, within, writeJson } from "./utils.js";
 
 // Profile content is CMS SignedData. This bounded DER reader extracts only its
@@ -165,10 +166,12 @@ export interface SigningOptions {
 }
 export interface SigningPreparation {
   ready: boolean;
+  emulatorTarget?: string;
   report: Json;
   redact: (text: string) => string;
 }
 const signingActions: Record<string, string> = {
+  EMULATOR_NOT_CONFIRMED: "无签名测试仅允许一台已确认的本机模拟器。请检查 hdc 连接或关闭模拟器模式并配置签名。",
   HDC_UNAVAILABLE: "未找到可用 hdc；请检查本次 DevEco Studio/SDK 工具路径或 PATH。已有签名无需因此重新生成。",
   HDC_LIST_FAILED: "hdc list targets 执行失败；请检查 HDC 工具、服务和设备连接。",
   HDC_LIST_TIMEOUT: "读取设备列表超时；请检查 HDC 服务和设备连接后重试。",
@@ -202,6 +205,22 @@ export function saveSigningReport(
   );
   writeJson(path.join(options.taskDir, "signing-report.json"), report);
 }
+/** In-memory transformation shared by agent copies and unsigned validation. */
+export function disableUnusedSigning(config: Json): string[] {
+  const changes: string[] = [];
+  for (const product of config.app?.products ?? []) {
+    if (product.signingConfig !== undefined) {
+      delete product.signingConfig;
+      changes.push("DISABLE_UNUSED_SIGNING_IN_COPY");
+    }
+  }
+  if (config.app?.signingConfigs?.length) {
+    config.app.signingConfigs = [];
+    changes.push("REMOVE_UNUSED_SIGNING_MATERIAL_FROM_COPY");
+  }
+  return changes;
+}
+
 export async function prepareSigning(
   options: SigningOptions,
 ): Promise<SigningPreparation> {
@@ -254,19 +273,22 @@ export async function prepareSigning(
     if (typeof entry.material?.storePassword === "string")
       secrets.add(entry.material.storePassword);
   }
-  if (!required) {
-    // Compilation/local tests do not prove installation; never block them on credentials.
-    for (const product of products ?? [])
-      if (product.signingConfig) {
-        delete product.signingConfig;
-        report.changes.push("DISABLE_UNUSED_SIGNING_IN_COPY");
-      }
-    if (config.app?.signingConfigs?.length) {
-      config.app.signingConfigs = [];
-      report.changes.push("REMOVE_UNUSED_SIGNING_MATERIAL_FROM_COPY");
+  const env = options.env ?? process.env;
+  const unsigned = required && env.ARKTS_EMULATOR_UNSIGNED === "1";
+  if (!required || unsigned) {
+    let emulatorTarget: string | undefined;
+    if (unsigned) {
+      const hdc = resolveHdc(options);
+      if (hdc) emulatorTarget = await identifyEmulator(hdc, workspace, env);
+      report.deviceCheck = { status: emulatorTarget ? "EMULATOR_CONFIRMED" : "BLOCKED" };
+      if (!emulatorTarget) return blocked(hdc ? "EMULATOR_NOT_CONFIRMED" : "HDC_UNAVAILABLE");
     }
+    // Compilation/local tests do not prove installation; never block them on credentials.
+    report.changes = disableUnusedSigning(config);
     if (report.changes.length)
       writeJson(path.join(workspace, "build-profile.json5"), config);
+    if (emulatorTarget)
+      return { ...finish(true, "UNSIGNED_EMULATOR", "仅在本机模拟器验证副本使用未签名包"), emulatorTarget };
     return finish(
       true,
       "NOT_REQUIRED",

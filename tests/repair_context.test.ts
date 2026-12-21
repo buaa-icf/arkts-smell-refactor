@@ -9,6 +9,33 @@ import { hash, readJson, readText, writeJson, writeText } from "../src/utils.js"
 import { fixture, makeProject } from "./helpers.js";
 
 const file = "feature/src/main/ets/Page.ets";
+test("073/091/092 首次重构和返修都使用免签编辑副本，不能绕过配置保护", async t => {
+  const p = makeProject(fixture(t)), profile = path.join(p.source, "build-profile.json5");
+  writeJson(profile, {
+    modules: [{ name: "feature", srcPath: "feature" }],
+    app: { products: [{ name: "default", signingConfig: "release" }, { name: "test", signingConfig: "other" }],
+      signingConfigs: [{ name: "release", material: { storeFile: "C:/Users/other/missing.p12", storePassword: "fixture-secret" } }] },
+  });
+  const before = hash(profile);
+  writeText(path.join(p.taskDir, "refactor-prompt.md"), "edit");
+  const repair = path.join(p.taskDir, "repair-prompt-1.md");
+  writeText(repair, "repair");
+  for (const [index, prompt] of [undefined, repair, repair].entries()) {
+    writeText(path.join(p.source, "run"), [
+      "(async () => { const fs = await import('node:fs');",
+      "const raw = fs.readFileSync('build-profile.json5','utf8');",
+      "if (raw.includes('fixture-secret') || raw.includes('missing.p12')) process.exit(81);",
+      "const config = JSON.parse(raw);",
+      "if (config.app.products.some(p => p.signingConfig) || config.app.signingConfigs.length || config.modules.length !== 1) process.exit(82);",
+      "fs.writeFileSync('" + file + "', 'export const value = " + index + ";');",
+      index === 2 ? "fs.writeFileSync('build-profile.json5','{}');" : "",
+      "})();",
+    ].join("\n"));
+    assert.equal(await refactorGate(p.taskDir, p.source, process.execPath, prompt), index === 2 ? 4 : 0);
+    assert.equal(hash(profile), before);
+    assert.equal(readText(p.target).trim(), "export const value = " + Math.min(index, 1) + ";");
+  }
+});
 function setup(root: string) {
   const p = makeProject(root), workspace = path.join(p.taskDir, "repair-workspace");
   writeText(path.join(p.taskDir, "baseline-production", file), "export class Page { work() { return 1; } }");

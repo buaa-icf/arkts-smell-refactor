@@ -191,6 +191,7 @@ test("list supports original arrays, inclusive ranges and no project or Skill; p
 
 test("independent runners contend for one lock, hard interruption requires recovery, and rollback protects concurrent user edits", async t => {
   const f = await fixture(t, { hold: true });
+  const journal = path.join(f.host.stateRoot, "active-case.json");
   const active = f.start(["--end", "1"]);
   t.after(() => { active.child.kill(); });
   try {
@@ -198,23 +199,23 @@ test("independent runners contend for one lock, hard interruption requires recov
     const second = await f.start(["--start", "2", "--end", "2"]).done;
     assert.equal(second.code, 2, second.log);
     assert.match(second.log, /EADDRINUSE/);
-    const before = JSON.parse(fs.readFileSync(path.join(f.host.stateRoot, "active-case.json"), "utf8"));
+    const before = JSON.parse(fs.readFileSync(journal, "utf8"));
     assert.equal(before.pending?.pid, Number(fs.readFileSync(f.hold)), JSON.stringify(before));
+    // Probe a copy under its own lock while the real CLI is held. After the
+    // runner dies, Windows can terminate its children before recovery starts.
+    const probe = await fixture(t);
+    fs.mkdirSync(probe.host.stateRoot);
+    const copy = path.join(probe.host.stateRoot, "active-case.json");
+    fs.copyFileSync(journal, copy);
+    const blocked = await probe.start(["--recover"], true).done;
+    assert.equal(blocked.code, 2, blocked.log);
+    assert.match(blocked.log, /仍在运行/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(copy, "utf8")), before);
     active.child.kill("SIGKILL");
     await active.done;
-    // Some Windows hosts terminate the entire job when its runner dies. Others leave the
-    // CLI alive. Only the latter can exercise the active-child branch on this host.
-    let orphanAlive = true;
-    try { process.kill(before.pending.pid, 0); } catch { orphanAlive = false; }
-    if (orphanAlive) {
-      const blocked = await f.start(["--recover"], true).done;
-      assert.equal(blocked.code, 2, blocked.log);
-      assert.match(blocked.log, /仍在运行/);
-    }
   } finally { fs.writeFileSync(f.release, "done"); }
   const pid = Number(fs.readFileSync(f.hold));
   await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
-  const journal = path.join(f.host.stateRoot, "active-case.json");
   assert.equal((await f.start(["--end", "1"]).done).code, 2);
   fs.writeFileSync(f.target, "concurrent user edit");
   assert.equal((await f.start(["--recover"], true).done).code, 2);

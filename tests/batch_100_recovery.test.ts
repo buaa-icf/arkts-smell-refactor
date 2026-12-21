@@ -42,7 +42,12 @@ test("batch recovery retires only stopped, owned backend operations and preserve
     assert.equal(JSON.parse(fs.readFileSync(session, "utf8")).state, "RUNNING");
   }
   fs.writeFileSync(applyLock, JSON.stringify(owner));
+  // Capture the CLI diagnostic in-process instead of interleaving it with
+  // the Node test worker's result stream on Windows.
+  const messages: string[] = [];
+  t.mock.method(console, "log", (message: string) => { messages.push(message); });
   assert.equal(await runBatch(["--recover"], host), 0);
+  assert.ok(messages.some(message => message.includes("已完成恢复与基线核验") && message.includes(dir)));
   assert.ok(!fs.existsSync(applyLock) && !fs.existsSync(opLock) && !fs.existsSync(journal));
   assert.equal(JSON.parse(fs.readFileSync(session, "utf8")).state, "INTERRUPTED");
   assert.ok(JSON.parse(fs.readFileSync(path.join(dir, "recovery.json"), "utf8")).rollbackVerified);

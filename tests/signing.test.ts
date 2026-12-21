@@ -11,6 +11,7 @@ import {
   signingToolFailure,
 } from "../src/signing.js";
 import { hvigorGate } from "../src/gate.js";
+import { unsignedArtifact, unsignedTestEnvironment } from "../src/emulator_unsigned.js";
 import { runCommand, which } from "../src/process.js";
 import { fixture } from "./helpers.js";
 import { readJson, readJson5, writeJson, writeText } from "../src/utils.js";
@@ -356,11 +357,15 @@ function fakeHdc(root: string) {
     const mode=${JSON.stringify(mode)}, args=process.argv.slice(2);
     if(mode==='expected-port' && process.env.HDC_SERVER_PORT!=='19540') process.exit(9);
     if(args[0]==='list') {
-      if(mode==='empty') console.log('[Empty]');
+      if(mode==='emulator'||mode==='phone') console.log('127.0.0.1:5555');
+      else if(mode==='two-emulators') console.log('127.0.0.1:5555\\n127.0.0.1:5556');
+      else if(mode==='empty') console.log('[Empty]');
       else if(mode==='list-failed') { console.error('fixture-secret private-list-output'); process.exit(4); }
       else if(mode==='too-many') console.log(Array.from({length:9},(_,i)=>'private-target-'+i).join('\\n'));
       else if(mode==='list-timeout') setTimeout(()=>{},30000);
       else console.log(mode==='multiple'?'private-target-a\\nprivate-target-b':'private-target-a');
+    } else if(args.join(' ')==='-t 127.0.0.1:5555 shell param get const.product.name') {
+      console.log(mode==='emulator'?'emulator':'phone');
     } else {
       if(mode==='udid-failed') { console.error('fixture-secret private-udid-output'); process.exit(5); }
       else if(mode==='malformed-udid') console.log('unavailable');
@@ -369,6 +374,57 @@ function fakeHdc(root: string) {
   `);
   return { launcher, configure };
 }
+
+test("仅显式启用且确认唯一模拟器时，构建和设备测试副本可使用未签名包", async t => {
+  const root = fixture(t), p = project(root), hdc = fakeHdc(root);
+  hdc.configure("emulator");
+  const src = path.join(p.source, "build-profile.json5");
+  const before = fs.readFileSync(src);
+  const options = { ...p, required: true, hdc: hdc.launcher };
+  assert.equal((await prepareSigning(options)).ready, false);
+  const env = { ...process.env, ARKTS_EMULATOR_UNSIGNED: "1" };
+  for (const stage of ["build", "test"] as const) {
+    const result = await prepareSigning({ ...options, stage, env });
+    assert.equal(result.ready, true);
+    assert.equal(result.report.status, "UNSIGNED_EMULATOR");
+    assert.equal(result.report.verification, "NOT_RUN");
+    assert.equal(JSON.stringify(result.report).includes("127.0.0.1"), false);
+    assert.equal(readJson5(path.join(p.workspace, "build-profile.json5")).app.products[0].signingConfig, undefined);
+  }
+  assert.deepEqual(fs.readFileSync(src), before);
+});
+
+test("无签名模式拒绝真机、多个目标、设备掉线和 HDC 故障，保留签名配置", async t => {
+  const root = fixture(t), p = project(root), hdc = fakeHdc(root);
+  const copy = path.join(p.workspace, "build-profile.json5"), before = fs.readFileSync(copy);
+  for (const mode of ["phone", "two-emulators", "empty", "list-failed", "authorized"]) {
+    hdc.configure(mode);
+    const result = await prepareSigning({ ...p, required: true, hdc: hdc.launcher,
+      env: { ...process.env, ARKTS_EMULATOR_UNSIGNED: "1" } });
+    assert.equal(result.ready, false);
+    assert.equal(result.report.reasonCode, "EMULATOR_NOT_CONFIRMED");
+    assert.deepEqual(fs.readFileSync(copy), before);
+  }
+});
+
+test("模拟器仅选用副本内实际存在的未签名产物，未知 Hvigor 版本拒绝适配", t => {
+  const root = fixture(t), copy = path.join(root, "copy");
+  for (const ext of ["hap", "hsp"]) {
+    const signed = path.join(copy, "entry-signed." + ext);
+    const unsigned = path.join(copy, "entry-unsigned." + ext);
+    fs.mkdirSync(copy, { recursive: true });
+    fs.writeFileSync(signed, "original");
+    assert.throws(() => unsignedArtifact(signed, copy));
+    writeText(unsigned, "built");
+    assert.equal(unsignedArtifact(signed, copy), unsigned);
+    assert.equal(fs.readFileSync(signed, "utf8"), "original");
+    assert.throws(() => unsignedArtifact(signed, path.join(copy, "child")));
+  }
+  const fake = path.join(root, "bin/hvigorw");
+  writeText(fake, "");
+  writeText(path.join(root, "hvigor-ohos-plugin/src/tasks/device-coverage-queue-center.js"), "unknown");
+  assert.throws(() => unsignedTestEnvironment(fake, "", "", {}), /未经验证/);
+});
 
 async function debugFixture(t: TestContext) {
   const p = await signedFixture(t);

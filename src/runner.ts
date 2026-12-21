@@ -26,7 +26,11 @@ import {
   walk,
 } from "./utils.js";
 import { displayCommand, runCommand } from "./process.js";
+import { watchAgent } from "./agent_progress.js";
+import { IDLE_EXIT, progressFile } from "./agent_recovery.js";
+import { recordFailure, type FailureHistory } from "./repair_policy.js";
 import { interruptTestResults } from "./test_progress.js";
+import { blockedFailure, gateBlocker, missingEvidence, observeGateReport } from "./gate_blockers.js";
 import { buildRepairPrompt } from "./prompts.js";
 import { frozenUiFailureEvidence } from "./test_ui.js";
 import { collectReactiveEvidence } from "./reactive_evidence.js";
@@ -129,6 +133,17 @@ export function agentErrorOutput(output: string): string {
   }
   return selected.join("\n");
 }
+function agentMirror(step: string): string | undefined {
+  const repair = /^repair-agent-(\d+)$/.exec(step);
+  if (step !== "refactor-agent" && !repair) return undefined;
+  const suffix = repair ? "-repair-prompt-" + repair[1] : "";
+  return "refactor-workspace" + suffix;
+}
+function agentAttemptFile(taskDir: string, step: string): string | undefined {
+  const mirror = agentMirror(step);
+  return mirror && path.join(taskDir, `agent-change-attempt-${mirror}.json`);
+}
+
 export async function runSpec(
   name: string,
   spec: CommandSpec,
@@ -138,6 +153,8 @@ export async function runSpec(
   dry = false,
   signal?: AbortSignal,
   taskDeadline?: number,
+  reserveSeconds = 0,
+  retryReserveSeconds = reserveSeconds,
 ): Promise<CommandResult> {
   if (!spec.command) return result(name, "SKIPPED", { reason: "缺少 command" });
   const command = Array.isArray(spec.command)
@@ -147,35 +164,64 @@ export async function runSpec(
     cwd = render(spec.cwd ?? defaultCwd, context);
   if (dry)
     return result(name, "DRY_RUN", { command: display, reason: "cwd=" + cwd });
+  const attemptFile = agentAttemptFile(taskDir, name);
+  if (attemptFile) fs.rmSync(attemptFile, { force: true });
   if (!isDir(cwd))
     return result(name, "BLOCKED", {
       command: display,
+      classification: "WORKING_DIRECTORY_MISSING",
       reason: "工作目录不存在：" + cwd,
     });
   if (taskDeadline !== undefined && now() >= taskDeadline)
     return result(name, "BLOCKED", {
       command: display,
-      reason: "单条异味总执行时间超过限制",
+      reason: "单条异味总执行时间超过限制", timeoutKind: "task",
     });
   const started = now(),
-    timeout = spec.timeoutSeconds ?? 1800,
-    seconds = Math.min(
-      timeout,
-      taskDeadline === undefined ? Infinity : taskDeadline - started,
-    );
+    timeout = spec.timeoutSeconds ?? (name.startsWith("repair-agent-") ? 420 : 1800),
+    available = taskDeadline === undefined ? Infinity : taskDeadline - started - reserveSeconds,
+    idle = spec.idleTimeoutSeconds ?? (attemptFile ? 300 : 0),
+    seconds = Math.min(timeout, available);
+  if (available <= 0 && reserveSeconds > 0)
+    return result(name, "BLOCKED", { command: display, timeoutKind: "validation-reserve",
+      reason: "剩余时间已达到复测预留边界" });
   const log = path.join(taskDir, name + ".log"),
     isTest = /^test(?:-repair-\d+)?$/.test(name);
   if (isTest) {
     fs.mkdirSync(taskDir, { recursive: true });
     fs.writeFileSync(log, "", "utf8");
   }
-  const run = await runCommand(command, {
+  // Only the bundled editing gate can safely restart its CLI in isolation.
+  // Arbitrary commands keep the parent watchdog and are never replayed.
+  const managed = !!attemptFile && idle > 0 && Array.isArray(command) &&
+    command[2] === "refactor" && path.resolve(cwd, command[1]) === fileURLToPath(new URL("./gate.js", import.meta.url));
+  const progress = managed ? progressFile(taskDir, agentMirror(name)!) : undefined;
+  if (progress) fs.rmSync(progress, { force: true });
+  const retryBudget = taskDeadline === undefined ? timeout :
+    Math.min(timeout, taskDeadline - started - retryReserveSeconds);
+  const invocation = managed ? [
+    ...command, "--idle-seconds", String(idle), "--idle-retry", spec.maxIdleRetries === 1 ? "1" : "0",
+    "--idle-retry-until", String(Date.now() + 1000 * retryBudget),
+  ] : command;
+  const watcher = attemptFile && idle > 0 ? watchAgent(!managed && idle < seconds ? idle : 0) : undefined;
+  const reportForRun = observeGateReport(taskDir, name);
+  const run = await runCommand(invocation, {
     cwd,
-    signal,
+    forwardTermination: managed,
+    signal: watcher && signal ? AbortSignal.any([watcher.signal, signal]) : watcher?.signal ?? signal,
     timeoutSeconds: seconds,
+    onStdoutLine: watcher?.observe,
     onOutput: isTest ? (text) => fs.appendFileSync(log, text, "utf8") : undefined,
-  });
-  const ending = run.timedOut
+  }).finally(() => watcher?.stop());
+  let diagnostic: CommandResult["agentProgress"];
+  if (progress && isFile(progress)) {
+    try { diagnostic = readJson(progress) as CommandResult["agentProgress"]; }
+    catch { /* A hard deadline may interrupt the diagnostic write. Keep the process result. */ }
+  }
+  const lastIdle = diagnostic?.idleAttempts?.at(-1);
+  const stalled = !run.timedOut && !signal?.aborted &&
+    (watcher?.signal.aborted || (managed && run.code === IDLE_EXIT && lastIdle && lastIdle.decision !== "restart"));
+  const ending = stalled ? "\nIDLE_TIMEOUT" : run.timedOut
     ? "\nTIMEOUT"
     : run.cancelled
       ? "\nCANCELLED_BY_FAIL_FAST"
@@ -189,7 +235,19 @@ export async function runSpec(
     command: display,
     duration_seconds: round(now() - started),
     output_file: log,
+    ...(watcher ? { agentProgress: diagnostic ?? watcher.summary() } : {}),
   };
+  if (stalled && lastIdle?.progress.stream?.budgetExhausted) {
+    const timeoutKind = taskDeadline === undefined || taskDeadline - started - retryReserveSeconds > timeout
+      ? "step" : retryReserveSeconds > 0 ? "validation-reserve" : "task";
+    return result(name, "BLOCKED", { ...fields, timeoutKind,
+      reason: timeoutKind === "validation-reserve"
+        ? `模型仍有增量，已为验证预留 ${round(retryReserveSeconds)} 秒，停止等待`
+        : "模型仍有增量，已达到运行时限" });
+  }
+  if (stalled) return result(name, "BLOCKED", { ...fields, timeoutKind: "idle",
+    reason: `Agent 连续 ${idle} 秒无新进展，已停止` +
+      (lastIdle ? `（${lastIdle.progress.phase}，${lastIdle.decision}）` : "") });
   if (run.cancelled && !run.timedOut) {
     interruptTest("同组门禁未通过，已由 fail-fast 终止", "TEST_GATE_CANCELLED");
     return result(name, "SKIPPED", {
@@ -198,22 +256,28 @@ export async function runSpec(
     });
   }
   if (run.timedOut) {
-    const reason =
-      taskDeadline !== undefined && now() >= taskDeadline
-        ? "单条异味总执行时间超过限制"
-        : `步骤执行时间超过 ${timeout} 秒`;
+    const timeoutKind = available > timeout ? "step" : reserveSeconds > 0 ? "validation-reserve" : "task";
+    const reason = timeoutKind === "task" ? "单条异味总执行时间超过限制"
+      : timeoutKind === "validation-reserve" ? `已为复测预留 ${round(reserveSeconds)} 秒，停止返修`
+      : `步骤执行时间超过 ${timeout} 秒`;
     interruptTest(reason, "TEST_GATE_TIMEOUT");
-    return result(name, "BLOCKED", { ...fields, reason });
+    return result(name, "BLOCKED", { ...fields, reason, timeoutKind });
   }
   if (run.error) {
     interruptTest(run.error, "TEST_GATE_INTERRUPTED");
-    return result(name, "BLOCKED", { ...fields, reason: run.error });
+    return result(name, "BLOCKED", { ...fields, reason: run.error,
+      classification: isTest ? "TEST_GATE_INTERRUPTED" : "COMMAND_LAUNCH_FAILED" });
   }
-  const manifest = path.join(taskDir, "test-results.json");
-  if (isTest && isFile(manifest) && readJson(manifest).status === "RUNNING") {
+  if (run.code === 6 && attemptFile && isFile(attemptFile) &&
+      readJson(attemptFile).conflictingFiles?.length) {
+    return result(name, "BLOCKED", { ...fields, exit_code: 6,
+      reason: "工作区发生并发修改，已阻止整批回写" });
+  }
+  const report = reportForRun();
+  if (isTest && report?.status === "RUNNING") {
     const reason = `测试进程已退出（code=${run.code}），未保存最终测试状态`;
     interruptTest(reason, "TEST_GATE_INTERRUPTED");
-    return result(name, "BLOCKED", { ...fields, exit_code: run.code, reason });
+    return result(name, "BLOCKED", { ...fields, exit_code: run.code, reason, classification: "TEST_GATE_INTERRUPTED" });
   }
   let passed = run.code === 0;
   if (spec.successOutputRegex)
@@ -230,6 +294,7 @@ export async function runSpec(
     ...fields,
     exit_code: run.code,
     reason: blocked ? `环境或工具链阻塞（匹配：${blocked[0]}）` : null,
+    ...(blocked ? gateBlocker(name, blockers, blocked[0], report) : {}),
   });
 }
 export function extractReviewJson(log: string, output?: string): Json | null {
@@ -431,6 +496,7 @@ export function buildFailureReport(
     schemaVersion: "1.0",
     attempt,
     stage,
+    step: failed.name,
     classification: classes[stage] ?? "UNSUPPORTED_FAILURE",
     repairable,
     summary: unavailable
@@ -447,43 +513,54 @@ export function buildAgentFailureReport(
   failed: CommandResult,
   attempt: number,
 ): Json {
-  const files = fs
-      .readdirSync(taskDir)
-      .map((name) => path.join(taskDir, name))
-      .filter(
-        (p) =>
-          path.dirname(p) === taskDir &&
-          /^agent-change-attempt-.*\.json$/.test(path.basename(p)),
-      )
-      .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs),
-    changes = files.length ? readJson(files[0]) : {},
-    rejected = changes.rejectedFiles ?? [],
+  const file = agentAttemptFile(taskDir, failed.name),
+    blocked = failed.status === "BLOCKED",
+    timeout = blocked && (!!failed.timeoutKind || /执行时间超过/.test(failed.reason ?? "")),
+    changes = file && !timeout && (!blocked || failed.exit_code === 6) && isFile(file) ? readJson(file) : {},
+    conflicts: string[] = changes.conflictingFiles ?? [],
+    rejected = blocked ? [] : changes.rejectedFiles ?? [],
     log =
       failed.output_file && isFile(failed.output_file)
         ? readText(failed.output_file).slice(-12000)
         : "",
-    noChange =
-      log.includes("未产生允许的生产代码修改") || failed.exit_code === 5;
+    noChange = !blocked && (failed.exit_code === 5 ||
+      (failed.exit_code == null && log.trimEnd().endsWith("未产生允许的生产代码修改")));
+  const base = {
+    schemaVersion: "1.0",
+    attempt,
+    stage: failed.name === "refactor-agent" ? "refactor-agent" : "repair-agent",
+    step: failed.name,
+    candidateProductionFiles: changes.candidateProductionFiles ?? [],
+    candidateProductionResources: changes.candidateProductionResources ?? [],
+    rejectedFiles: rejected,
+    logTail: log,
+  };
+  if (conflicts.length) return {
+    ...base, classification: "WORKSPACE_CONFLICT", repairable: false,
+    summary: "工作区发生并发修改，已阻止整批回写", conflictingFiles: conflicts,
+    issues: conflicts.map(filePath => ({ category: "workspace-conflict", filePath, reason: "文件已被其他操作修改" })),
+  };
+  if (timeout) return {
+    ...base, classification: failed.timeoutKind === "idle" ? "AGENT_IDLE_TIMEOUT" : "AGENT_TIMEOUT",
+    timeoutKind: failed.timeoutKind, agentProgress: failed.agentProgress, repairable: false,
+    summary: failed.reason, issues: [{ category: "timeout", reason: failed.reason }],
+  };
   const classification = rejected.length
       ? "MODIFICATION_BOUNDARY_VIOLATION"
       : noChange
         ? "NO_ALLOWED_PRODUCTION_CHANGE"
-        : "AGENT_EXECUTION_FAILURE",
+        : blocked && failed.classification && failed.classification !== "GATE_BLOCKED"
+          ? failed.classification : "AGENT_EXECUTION_FAILURE",
     summary = rejected.length
       ? "Agent 修改未授权文件；下一轮在授权范围内重新设计"
       : noChange
         ? "Agent 未完成可同步的生产变更"
         : (failed.reason ?? "Agent 执行失败，未形成可验证生产变更");
   return {
-    schemaVersion: "1.0",
-    attempt,
-    stage: "repair-agent",
+    ...base,
     classification,
     repairable: !!rejected.length || noChange,
     summary,
-    candidateProductionFiles: changes.candidateProductionFiles ?? [],
-    candidateProductionResources: changes.candidateProductionResources ?? [],
-    rejectedFiles: rejected,
     issues: rejected.length
       ? rejected.map((p: string) => ({
           category: "unauthorized-file-change",
@@ -496,7 +573,6 @@ export function buildAgentFailureReport(
             reason: summary,
           },
         ],
-    logTail: log,
   };
 }
 type Progress = (name: string, status: string) => void;
@@ -607,7 +683,9 @@ export function finalResult(
           : statuses.length > 0 && statuses.every((s) => s === "PASS")
             ? "PASS"
             : "INCOMPLETE";
-  return { schemaVersion: "1.0", taskId, verdict, steps };
+  const blocked = verdict === "BLOCKED" ? terminal.find(step => step.status === "BLOCKED") : undefined;
+  return { schemaVersion: "1.0", taskId, verdict, steps,
+    ...(blocked?.classification ? { classification: blocked.classification } : {}) };
 }
 export async function executePipeline(
   taskDir: string,
@@ -627,17 +705,27 @@ export async function executePipeline(
     context = contextFor(taskDir, task),
     results: CommandResult[] = [],
     attempts: Json[] = [];
+  let gateHistory: FailureHistory | undefined;
+  let repairStopReason: string | undefined;
+  let reserve = config.validationReserveSeconds ?? Math.min(180, Math.max(0, timeout * 0.15));
+  if (!Number.isFinite(reserve) || reserve < 0)
+    throw new Error("validationReserveSeconds 必须是非负有限数");
+  if (config.maxRepeatedFailures !== undefined &&
+      (!Number.isInteger(config.maxRepeatedFailures) || config.maxRepeatedFailures < 0))
+    throw new Error("maxRepeatedFailures 必须是非负整数");
+  let lastFailure: Json | undefined;
   const finish = (
     terminal: CommandResult[],
     repairs: number,
     retries: number,
   ) => {
     const filtered = terminal.filter(i => !(mode === "skip" && i.name.split("-repair-")[0] === "linter" && i.status === "SKIPPED"));
-    const output = {
+    const output: Json = {
         ...finalResult(task.task_id, results, dry, filtered),
         validationPolicy: policy,
         agentPolicy: config.agentPolicy,
         repairAttempts: repairs,
+        ...(repairStopReason ? { repairStopReason } : {}),
         reviewRetries: retries,
         reviewFormatRetries: formatRetries,
         attempts,
@@ -648,11 +736,16 @@ export async function executePipeline(
             s.status === "BLOCKED" && s.reason?.includes("总执行时间超过限制"),
         ),
       };
+    if (output.verdict === "PASS") fs.rmSync(path.join(taskDir, "failure-report.json"), { force: true });
+    if (lastFailure && terminal.some(s => s.name === lastFailure!.step && s.status === output.verdict))
+      output.classification = lastFailure.classification;
     writeJson(path.join(taskDir, "result.json"), output);
     return output;
   };
   let formatRetries = 0;
   const saveFailure = (failure: Json, index: number | string) => {
+    lastFailure = failure;
+    if (failure.stopReason) repairStopReason = failure.stopReason;
     writeJson(path.join(taskDir, "failure-report.json"), failure);
     writeJson(path.join(taskDir, `failure-report-${index}.json`), failure);
   };
@@ -667,6 +760,8 @@ export async function executePipeline(
       dry,
       undefined,
       deadline,
+      0,
+      reserve,
     );
     results.push(current);
     progress?.("重构 Agent", current.status);
@@ -705,6 +800,7 @@ export async function executePipeline(
     terminal: CommandResult[] = [];
   const maxRepairs = Math.max(0, Math.trunc(config.maxRepairAttempts ?? 3));
   while (true) {
+    const validationStarted = now();
     const suffix = repairs ? "-repair-" + repairs : "",
       gates = await runGates(
         taskDir,
@@ -727,7 +823,7 @@ export async function executePipeline(
     const gatesPass = gates.filter(s => !(mode === "skip" && s.name === "linter" + suffix)).every(
         (s) => s.status === "PASS" || (dry && s.status === "DRY_RUN"),
       );
-    let reviewResult: CommandResult;
+    let reviewResult: CommandResult, uncertain: Json | undefined;
     if (gatesPass && config.reviewAgent) {
       const spec = config.reviewAgent,
         maxRetries = dry ? 0 : Math.max(0, spec.maxEnvironmentRetries ?? 0);
@@ -765,6 +861,7 @@ export async function executePipeline(
         // print a full PASS before terminating with EPIPE on the same attempt.
         if (reviewResult.status === "FAIL" || (reviewResult.exit_code != null && reviewResult.exit_code !== 0)) {
           reviewResult.status = "BLOCKED";
+          reviewResult.classification ??= "REVIEW_EXECUTION_FAILURE";
           reviewResult.reason ??= `只读评审进程异常退出（code=${reviewResult.exit_code ?? "unknown"}），本轮没有可信的语义结论`;
         }
         if (
@@ -785,6 +882,7 @@ export async function executePipeline(
           if (prompt) {
             formatRetries++;
             reviewResult!.status = "BLOCKED";
+            reviewResult!.classification = "REVIEW_OUTPUT_INVALID";
             reviewResult!.reason = "评审 JSON 无效，尝试一次仅格式修复";
             results.push(reviewResult!);
             const promptFile = path.join(taskDir, `review-format-prompt${suffix}.md`);
@@ -796,14 +894,24 @@ export async function executePipeline(
               if (preservesReview(original, formatted)) {
                 data = parseReview(formatted);
                 writeJson(path.join(taskDir, `review${suffix}${retrySuffix}.json`), data);
-              } else { reviewResult.status = "BLOCKED"; reviewResult.reason = "格式修复改变原评审内容、结论不自洽或仍无效"; }
+              } else { reviewResult.status = "BLOCKED"; reviewResult.classification = "REVIEW_OUTPUT_INVALID"; reviewResult.reason = "格式修复改变原评审内容、结论不自洽或仍无效"; }
             } else reviewResult.status = "BLOCKED";
           }
         }
-        const verdict = String(data?.verdict ?? "UNCERTAIN").toUpperCase();
-        if (reviewResult!.status === "PASS") reviewResult!.status = ["PASS", "FAIL"].includes(verdict) ? verdict as Status : "BLOCKED";
-        if (reviewResult!.status === "BLOCKED")
-          reviewResult!.reason = "评审输出为 UNCERTAIN 或缺少有效 verdict JSON";
+        if (reviewResult!.status === "PASS") {
+          const verdict = typeof data?.verdict === "string" ? data.verdict.toUpperCase() : "";
+          if (verdict === "PASS" || verdict === "FAIL") reviewResult!.status = verdict;
+          else if (data && verdict === "UNCERTAIN") {
+            uncertain = data;
+            reviewResult!.status = "BLOCKED";
+            reviewResult!.classification = missingEvidence(data).length ? "REVIEW_CONTEXT_INCOMPLETE" : "REVIEW_UNCERTAIN";
+            reviewResult!.reason = typeof data.summary === "string" && data.summary.trim() ? data.summary : "语义评审结论为 UNCERTAIN";
+          } else {
+            reviewResult!.status = "BLOCKED";
+            reviewResult!.classification = "REVIEW_OUTPUT_INVALID";
+            reviewResult!.reason = "评审输出缺少有效 verdict JSON";
+          }
+        }
       }
       progress?.("评审 Agent", reviewResult!.status);
     } else
@@ -818,19 +926,32 @@ export async function executePipeline(
     const failed =
       terminal.find((s) => s.status === "BLOCKED") ??
       terminal.find((s) => s.status === "FAIL");
-    if (
-      dry ||
-      !failed ||
-      failed.status === "BLOCKED" ||
-      repairs >= maxRepairs ||
-      !config.repairAgent
-    )
+    if (dry || !failed) break;
+    if (failed.status === "BLOCKED") {
+      const failure = blockedFailure(failed, repairs + 1, uncertain);
+      failed.classification = failure.classification;
+      saveFailure(failure, repairs + 1);
       break;
-    let failure = buildFailureReport(taskDir, task, failed, repairs + 1);
+    }
+    const gateFailure = buildFailureReport(taskDir, task, failed, repairs + 1);
+    if (config.validationReserveSeconds === undefined && deadline !== undefined)
+      reserve = Math.max(reserve, now() - validationStarted);
+    if (config.repairAgent && maxRepairs > 0)
+      gateHistory = recordFailure(gateFailure, gateHistory, config.maxRepeatedFailures);
+    let failure = gateFailure;
     saveFailure(failure, repairs + 1);
-    if (!failure.repairable) break;
+    if (!failure.repairable || repairs >= maxRepairs || !config.repairAgent) break;
     let repaired = false;
+    let editHistory: FailureHistory | undefined;
     while (failure.repairable && repairs < maxRepairs) {
+      if (deadline !== undefined && deadline - now() <= reserve) {
+        failure.repairable = false;
+        failure.stopReason = "VALIDATION_BUDGET_RESERVED";
+        failure.validationReserveSeconds = round(reserve);
+        failure.summary += `。剩余时间不足以返修并预留 ${round(reserve)} 秒复测，停止自动返修`;
+        saveFailure(failure, repairs + 1);
+        break;
+      }
       repairs++;
       const prompt = path.join(taskDir, `repair-prompt-${repairs}.md`);
       writeText(
@@ -854,6 +975,7 @@ export async function executePipeline(
         false,
         undefined,
         deadline,
+        reserve,
       );
       results.push(current);
       progress?.(`修复 Agent 第${repairs}轮`, current.status);
@@ -864,6 +986,14 @@ export async function executePipeline(
       terminal = [current];
       attempts.push({ attempt: repairs, steps: terminal });
       failure = buildAgentFailureReport(taskDir, current, repairs + 1);
+      if (current.timeoutKind === "validation-reserve") {
+        failure.stopReason = "VALIDATION_BUDGET_RESERVED";
+        failure.validationReserveSeconds = round(reserve);
+      }
+      editHistory = recordFailure(failure, editHistory, config.maxRepeatedFailures);
+      // A rejected edit never reached validation. Keep the last actual gate
+      // diagnosis separate from the reason this attempt could not sync.
+      failure.unresolvedGate = gateFailure;
       saveFailure(failure, repairs + 1);
       if (current.status === "BLOCKED" || !failure.repairable) break;
     }

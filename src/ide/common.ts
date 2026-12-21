@@ -396,6 +396,7 @@ export function configurationDigest(ctx: BridgeContext): string {
     .update(
       stable({
         config,
+        unsignedEmulator: process.env.ARKTS_EMULATOR_UNSIGNED === "1",
         adapter: ADAPTER_VERSION,
         runtime: process.version,
         backendSources: files,

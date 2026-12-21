@@ -173,6 +173,7 @@ test("timeout and interrupted attempts defer cleanup until all child processes a
   writeText(path.join(run, "staging/project/keep.ets"), "pending source");
   writeJson(path.join(run, "candidate.json"), {});
   for (const [completed, pipeline] of [[false, {}], [true, { timedOut: true }],
+    [true, { steps: [{ timeoutKind: "idle" }] }], [true, { steps: [{ timeoutKind: "validation-reserve" }] }],
     [true, { steps: [{ reason: "总执行时间超过限制" }] }]] as [boolean, Json][]) {
     const result = cleanupAttempt(run, "task.validateWorkspace", completed, pipeline);
     assert.equal(result.deferred, true);

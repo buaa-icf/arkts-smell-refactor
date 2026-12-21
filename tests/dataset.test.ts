@@ -128,6 +128,11 @@ test("自动命令使用 Node 而非 Python，保留并行验证和返修配置"
   );
   assert.equal(config.maxRepairAttempts, 3);
   assert.equal(config.taskTimeoutSeconds, 1200);
+  assert.equal(config.refactorAgent!.idleTimeoutSeconds, 300);
+  assert.equal(config.repairAgent!.idleTimeoutSeconds, 300);
+  assert.equal(config.refactorAgent!.maxIdleRetries, 1);
+  assert.equal(config.repairAgent!.maxIdleRetries, 1);
+  assert.equal(config.repairAgent!.timeoutSeconds, 420);
   assert.equal(
     (config.refactorAgent!.command as string[])[0],
     process.execPath,

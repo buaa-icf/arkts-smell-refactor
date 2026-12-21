@@ -3,10 +3,10 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import type { Json } from "./models.js";
 import { taskFromJson, targetPath } from "./models.js";
 import {
-  copyTree,
   escapeRe,
   isDir,
   isFile,
@@ -21,12 +21,15 @@ import {
 } from "./utils.js";
 import { installCancellationHandlers, runCommand, which } from "./process.js";
 import { deviceToolEnvironment, resolveHdc } from "./device_tools.js";
+import { unsignedTestEnvironment } from "./emulator_unsigned.js";
+import { prepareHvigorCache } from "./hvigor_cache.js";
 import {
   changedCurrentLines,
   freshCopy,
+  refreshValidationCopy,
   syncProductionChanges,
 } from "./workspace.js";
-import { buildTestPlan, freezeTestPlan } from "./test_plan.js";
+import { buildTestPlan, freezeTestPlan, testPlanClassification } from "./test_plan.js";
 import { resultEvidence, runTestPlan } from "./test_execution.js";
 import { writeTestState } from "./test_progress.js";
 import {
@@ -39,6 +42,7 @@ import {
 } from "./runtime_smoke.js";
 import { smellGate } from "./smell.js";
 import { runAgent } from "./agent_runtime.js";
+import type { IdlePolicy } from "./agent_recovery.js";
 import { prepareReviewPrompt } from "./review_packet.js";
 import { prepareRepairContext } from "./repair_context.js";
 import {
@@ -74,6 +78,7 @@ export async function refactorGate(
   promptFile?: string,
   model?: string,
   variant?: string,
+  idle?: IdlePolicy,
 ): Promise<number> {
   const raw = readJson(path.join(taskDir, "task.json")),
     task = taskFromJson(raw),
@@ -105,7 +110,9 @@ export async function refactorGate(
     const prompt = basePrompt + (evidence?.prompt ?? "");
     writeText(path.join(taskDir, promptFile ? path.basename(promptFile, path.extname(promptFile)) + "-agent-prompt.md" : "refactor-agent-prompt.md"), prompt);
     writeText(attachment, prompt);
-    const code = await runAgent(deveco, taskDir, workspace, attachment, { role: promptFile ? "repair" : "refactor", model, variant, title: task.task_id });
+    const code = await runAgent(deveco, taskDir, workspace, attachment, {
+      role: promptFile ? "repair" : "refactor", model, variant, title: task.task_id, idle,
+    });
     if (code !== 0) return code;
   } finally {
     fs.rmSync(attachment, { force: true });
@@ -157,6 +164,7 @@ export async function hvigorGate(
       );
       writeTestState(path.join(taskDir, "test-results.json"), {
         status: "BLOCKED",
+        classification: testPlanClassification(e),
         reason: String(e),
         jobs: [],
       });
@@ -171,12 +179,15 @@ export async function hvigorGate(
     path: workspace,
     sourceRoot: source,
   });
-  if (!isDir(workspace)) freshCopy(source, workspace, false);
-  else copyTree(source, workspace, false);
+  refreshValidationCopy(source, workspace, taskDir);
   const rawTask = isFile(path.join(taskDir, "task.json"))
     ? readJson(path.join(taskDir, "task.json"))
     : {};
   const executionEnv = devecoEnvironment(hvigor);
+  if (executionEnv.ARKTS_HVIGOR_SEED) {
+    const cache = await prepareHvigorCache(workspace, executionEnv).catch(() => "unavailable");
+    console.log("HVIGOR_OFFLINE_CACHE " + cache);
+  }
   const signingOptions = {
     taskDir,
     source,
@@ -190,6 +201,18 @@ export async function hvigorGate(
     env: executionEnv,
   };
   const signing = await prepareSigning(signingOptions);
+  let instrumentEnv: NodeJS.ProcessEnv | undefined;
+  if (plan && signing.emulatorTarget) {
+    try {
+      instrumentEnv = unsignedTestEnvironment(hvigor, signingOptions.hdc, signing.emulatorTarget, executionEnv);
+    } catch (error) {
+      signing.ready = false;
+      Object.assign(signing.report, {
+        status: "BLOCKED", reasonCode: "UNSUPPORTED_EMULATOR_TOOLCHAIN", reason: String(error),
+      });
+      saveSigningReport(signingOptions, signing.report);
+    }
+  }
   console.log(
     `SIGNING_PREPARATION status=${signing.report.status} required=${signingOptions.required}`,
   );
@@ -224,10 +247,11 @@ export async function hvigorGate(
       hvigorLauncher(hvigor),
       executionEnv,
       signing.redact,
+      instrumentEnv,
     );
     signing.report.verification =
       signingOptions.required && code === 0
-        ? "DEVICE_TEST_EXECUTION_CONFIRMED"
+        ? signing.emulatorTarget ? "UNSIGNED_EMULATOR_TEST_EXECUTED" : "DEVICE_TEST_EXECUTION_CONFIRMED"
         : "NOT_CONFIRMED";
     signing.report.executionStatus =
       code === 0 ? "PASS" : code === 3 ? "BLOCKED" : "FAIL";
@@ -240,7 +264,7 @@ export async function hvigorGate(
   );
   console.log(signing.redact(result.output));
   if (
-    signingOptions.required &&
+    signingOptions.required && !signing.emulatorTarget &&
     (signingToolFailure(result.output) ||
       (result.code === 0 && !/@SignHap\b/.test(result.output)))
   ) {
@@ -253,7 +277,9 @@ export async function hvigorGate(
     return 3;
   }
   signing.report.verification =
-    signingOptions.required && result.code === 0
+    signing.emulatorTarget && result.code === 0
+      ? "UNSIGNED_BUILD_INSTALLATION_NOT_VERIFIED"
+      : signingOptions.required && result.code === 0
       ? "BUILD_SIGNING_COMPLETED_INSTALLATION_NOT_VERIFIED"
       : "NOT_REQUIRED_OR_NOT_CONFIRMED";
   saveSigningReport(signingOptions, signing.report);
@@ -276,23 +302,48 @@ export function ensureValidationModuleScope(storageRoot: string): void {
     type: "commonjs",
   });
 }
-export function parseLinterIssues(output: string, fallback: string): Json[] {
-  return [
-    ...output.matchAll(
-      /^\s*(?:(.*?\.(?:ets|ts))[:(])?(\d+)[,:](\d+)\)?\s+(error|warn|warning|suggestion)\s+(.*)$/gim,
-    ),
-  ].map((m) => {
+function linterDiagnostics(output: string, fallback: string) {
+  const issues: Json[] = [];
+  let file = fallback, remaining = 0, complete = true;
+  let summary: number[] | undefined;
+  for (const line of stripVTControlCharacters(output).split(/[\r\n]+/)) {
+    const header = /^\s*(.+\.[\w-]+)\s*\((\d+)\)\s*$/.exec(line);
+    if (header) {
+      if (remaining !== 0) complete = false;
+      file = header[1].trim();
+      remaining = Number(header[2]);
+      continue;
+    }
+    const totals = /^\s*-?Defects:\s*(\d+);\s*Errors:\s*(\d+);\s*Warns:\s*(\d+);\s*Suggestions:\s*(\d+);?\s*$/i.exec(line);
+    if (totals) {
+      if (summary) complete = false;
+      summary = totals.slice(1).map(Number);
+      continue;
+    }
+    const m = /^\s*(?:(.+?\.[\w-]+)[:(])?(\d+)[,:](\d+)\)?\s+(error|warn|warning|suggestion)\s+(.+)$/i.exec(line);
+    if (!m) continue;
+    if (remaining > 0) remaining--;
     const detail = m[5].trim(),
       rule = /\s+(@\S+)\s*$/.exec(detail);
-    return {
-      filePath: (m[1] ?? fallback).trim(),
+    issues.push({
+      filePath: (m[1] ?? file).trim(),
       line: +m[2],
       column: +m[3],
       severity: m[4].toLowerCase().replace("warning", "warn"),
       rule: rule?.[1] ?? "",
       message: rule ? detail.slice(0, rule.index).trimEnd() : detail,
-    };
-  });
+    });
+  }
+  const counts = ["error", "warn", "suggestion"].map(
+    severity => issues.filter(i => i.severity === severity).length,
+  );
+  if (summary && [issues.length, ...counts].some((n, i) => n !== summary[i]))
+    complete = false;
+  const mask = counts.reduce((bits, count) => (bits << 1) | Number(count > 0), 0);
+  return { issues, mask, summary, complete: complete && remaining === 0 };
+}
+export function parseLinterIssues(output: string, fallback: string): Json[] {
+  return linterDiagnostics(output, fallback).issues;
 }
 export async function linterGate(
   taskDir: string,
@@ -300,14 +351,29 @@ export async function linterGate(
   codelinter: string,
   config?: string,
 ): Promise<number> {
-  const changes =
+  const report = path.join(taskDir, "linter-after.json");
+  fs.rmSync(report, { force: true });
+  const changes: string[] =
       readJson(path.join(taskDir, "refactor-changes.json"))
         .changedProductionFiles ?? [],
-    introduced: Json[] = [];
+    files = new Map<string, { relative: string; lines: Set<number> | null }>(),
+    introduced = new Map<string, Json>();
+  const key = (p: string) => {
+    const absolute = path.resolve(source, p.replaceAll("\\", "/"));
+    return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+  };
   for (const r of changes) {
     const current = path.resolve(source, r);
     if (!within(current, source)) throw new Error("Linter 文件越界");
     if (!isFile(current)) continue;
+    const baseline = path.join(taskDir, "baseline-production", r);
+    files.set(key(current), {
+      relative: r,
+      lines: isFile(baseline) ? changedCurrentLines(baseline, current) : null,
+    });
+  }
+  for (const { relative: r } of files.values()) {
+    const current = path.resolve(source, r);
     const command = [
         codelinter,
         current,
@@ -316,21 +382,28 @@ export async function linterGate(
         "error,warn,suggestion",
       ],
       result = await runCommand(command, { cwd: source, stream: true });
-    if (result.error || (result.code !== 0 && result.code !== 1))
-      return result.code ?? 3;
-    const baseline = path.join(taskDir, "baseline-production", r),
-      lines = changedCurrentLines(baseline, current);
-    introduced.push(
-      ...parseLinterIssues(result.output, r).filter(
-        (i) => !isFile(baseline) || lines.has(i.line),
-      ),
-    );
+    // CodeLinter encodes errors/warnings/suggestions as 4/2/1. Validate the
+    // whole invocation before excluding diagnostics outside the edited lines.
+    const { issues, mask, summary, complete } = linterDiagnostics(result.output, r);
+    const validExit = result.code === 0 ||
+      (summary ? result.code === mask : result.code === 1 && issues.length > 0);
+    if (result.error || result.cancelled || result.timedOut || !complete || !validExit) {
+      console.error(`LINTER_GATE_BLOCKED: ${r} 执行异常或诊断不完整 (exit=${result.code}) ${result.error ?? ""}`);
+      return 3;
+    }
+    for (const issue of issues) {
+      const file = files.get(key(issue.filePath));
+      if (!file || (file.lines && !file.lines.has(issue.line))) continue;
+      issue.filePath = file.relative;
+      introduced.set(JSON.stringify(issue), issue);
+    }
   }
-  writeJson(path.join(taskDir, "linter-after.json"), introduced);
-  if (introduced.length) {
+  const defects = [...introduced.values()];
+  writeJson(report, defects);
+  if (defects.length) {
     console.error(
       "本次变更新增或触及 Linter 缺陷：" +
-        introduced.map((i) => `${i.filePath}:${i.line}`).join(", "),
+        defects.map((i) => `${i.filePath}:${i.line}`).join(", "),
     );
     return 1;
   }
@@ -536,6 +609,12 @@ export async function gateMain(args: string[]): Promise<number> {
       options["prompt-file"],
       options.model,
       options.variant,
+      Number(options["idle-seconds"]) > 0 ? {
+        seconds: Number(options["idle-seconds"]),
+        retry: options["idle-retry"] === "1",
+        repair: !!options["prompt-file"],
+        retryUntil: Number(options["idle-retry-until"]) || 0,
+      } : undefined,
     );
   if (command === "hvigor")
     return hvigorGate(

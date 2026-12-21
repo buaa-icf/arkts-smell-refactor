@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type { Json } from "./models.js";
 import {
   isFile,
@@ -20,6 +21,8 @@ import {
 export const TEST_TOOL_BLOCKERS =
   "\\[Fail\\]\\s*ExecuteCommand\\s+need\\s+connect-key\\b|Connect server failed|\\[Empty\\]|no (?:available |connected )?devices?\\b|device not found|device[^\\r\\n]*(?:offline|not connected)|\\bFailed[^\\r\\n]*@SignHap\\b|Invalid storeFile value|(?:hap/hsp|hap|hsp) package is signed";
 export function testToolBlocker(output: string): Json | null {
+  if (output.includes("EMULATOR_GATE_BLOCKED"))
+    return { classification: "EMULATOR_UNAVAILABLE", reason: "模拟器或未签名测试产物不可用" };
   if (
     /INSTALL_FAILED_NO_MATCHING_ABIS|install parse native so failed|Abi type supported by the device does not match/i.test(
       output,
@@ -145,10 +148,12 @@ export async function runTestPlan(
   launcher: string[],
   env = process.env,
   redactOutput: (text: string) => string = (text) => text,
+  unsignedInstrumentEnv?: NodeJS.ProcessEnv,
 ): Promise<number> {
   if (!plan.jobs?.length) {
     writeTestState(path.join(taskDir, "test-results.json"), {
       status: "BLOCKED",
+      classification: "TEST_PLAN_NO_RUNNABLE_TESTS",
       reason: "empty test plan",
       jobs: [],
     });
@@ -218,11 +223,12 @@ export async function runTestPlan(
     const monitor = monitorTestJob(
       current, evidenceDir, artifacts, timeouts, redactOutput, save,
     );
+    const unsigned = job.kind === "instrument" && unsignedInstrumentEnv !== undefined;
     let run;
     try {
       run = await runCommand(command, {
         cwd: workspace,
-        env,
+        env: unsigned ? unsignedInstrumentEnv : env,
         signal: monitor.signal,
         onStdoutLine: monitor.onLine,
         onStderrLine: monitor.onLine,
@@ -244,6 +250,7 @@ export async function runTestPlan(
     else if (run.error)
       evidence = {
         status: "BLOCKED",
+        classification: "TEST_TOOL_UNAVAILABLE",
         reason: "cannot launch Hvigor: " + run.error,
       };
     else if (run.code !== 0) {
@@ -263,15 +270,23 @@ export async function runTestPlan(
     }
     if (job.kind === "instrument" && evidence.status === "PASS") {
       const log = path.join(artifacts, "coverage.log"),
-        text = isFile(log) ? readText(log) : "";
+        text = isFile(log) ? readText(log) : "",
+        output = unsigned ? stripVTControlCharacters(run.output) : "";
+      const installed = !unsigned || (
+        /^EMULATOR_UNSIGNED_OUTPUTS\s*$/m.test(output) &&
+        /^> hvigor Finished install haps\b/m.test(output)
+      );
       if (
+        !installed ||
         !text.includes("OHOS_REPORT_RESULT:") ||
         !text.includes("TestFinished-ResultCode: 0")
       )
         evidence = {
           ...evidence,
           status: "BLOCKED",
-          reason: "missing fresh device execution completion evidence",
+          classification: installed ? "TEST_DEVICE_EVIDENCE_MISSING" : "EMULATOR_INSTALL_UNCONFIRMED",
+          reason: installed ? "missing fresh device execution completion evidence"
+            : "missing unsigned emulator package selection or installation evidence",
         };
     }
     evidence = JSON.parse(
@@ -279,6 +294,11 @@ export async function runTestPlan(
         typeof value === "string" ? redactOutput(value) : value,
       ),
     );
+    if (evidence.status === "BLOCKED") {
+      evidence.classification ??= "TEST_RESULT_INCOMPLETE";
+      results.classification = evidence.classification;
+      results.reason = evidence.reason;
+    }
     if (evidence.status !== "PASS")
       for (const saved of Object.values(current.artifacts) as string[])
         console.log(readText(saved).slice(-12000));

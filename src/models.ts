@@ -35,6 +35,10 @@ export interface CommandResult {
   duration_seconds: number;
   output_file?: string | null;
   reason?: string | null;
+  classification?: string;
+  reasonCode?: string;
+  timeoutKind?: "idle" | "step" | "task" | "validation-reserve";
+  agentProgress?: import("./agent_progress.js").AgentProgress;
 }
 export interface CommandSpec {
   command?: string | string[];
@@ -42,6 +46,8 @@ export interface CommandSpec {
   enabled?: boolean;
   reason?: string;
   timeoutSeconds?: number;
+  idleTimeoutSeconds?: number;
+  maxIdleRetries?: number;
   blockedOutputRegex?: string;
   blockedOutputScope?: string;
   successOutputRegex?: string;
@@ -50,6 +56,8 @@ export interface CommandSpec {
 }
 export interface Config {
   taskTimeoutSeconds?: number;
+  validationReserveSeconds?: number;
+  maxRepeatedFailures?: number;
   linterMode?: "required" | "skip";
   maxRepairAttempts?: number;
   refactorAgent?: CommandSpec | null;

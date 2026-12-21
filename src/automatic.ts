@@ -155,7 +155,9 @@ export function autoConfig(
           cwd: "{task_dir}",
           blockedOutputRegex: agentBlockers,
           blockedOutputScope: "agent-errors",
-          timeoutSeconds: 3600,
+          idleTimeoutSeconds: 300,
+          maxIdleRetries: 1,
+          timeoutSeconds: repair ? 420 : 3600,
         }
       : null;
   const hvigor = (name: string) =>
@@ -416,6 +418,7 @@ export async function runTasks(
         verdict: result.verdict,
         durationSeconds: result.durationSeconds,
         timedOut: result.timedOut,
+        repairStopReason: result.repairStopReason,
         taskDir,
       });
     } catch (error) {

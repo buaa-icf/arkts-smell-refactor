@@ -559,20 +559,21 @@ export async function validateCandidate(
         path.join(oldRun, "content/before", item.relativePath),
         path.join(taskDir, "baseline-production", item.relativePath),
       );
-  writeJson(path.join(taskDir, "refactor-changes.json"), {
+  const changes = {
     changedProductionFiles: candidate.changes
       .filter((i: Json) => i.kind === "source")
       .map((i: Json) => i.relativePath),
     changedProductionResources: candidate.changes
       .filter((i: Json) => i.kind === "resource")
       .map((i: Json) => i.relativePath),
-  });
+  };
+  writeJson(path.join(taskDir, "refactor-changes.json"), changes);
   const task = taskFromJson(readJson(path.join(taskDir, "task.json")));
   prepareReviewMaterials(
     taskDir,
     task.project_root,
-    readJson(path.join(taskDir, "refactor-changes.json"))
-      .changedProductionFiles,
+    changes.changedProductionFiles,
+    changes.changedProductionResources,
   );
   const plan = pipelineConfig(ctx, taskDir, "validate");
   ctx.emit("workflow.changed", {
