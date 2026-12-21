@@ -122,6 +122,44 @@ test("相同测试名及断言文字但栈帧位置不同，不能视为原始�
   assert.equal(verdict, "TEST_BASELINE_INCONCLUSIVE");
 });
 
+for (const scenario of ["proven", "wrong-case", "different-command", "failed", "device", "error", "unfrozen", "offline", "timeout"]) {
+  test("isolated local assertion replay: " + scenario, async t => {
+    const root = fixture(t), attempt = path.join(root, "test-attempts", "attempt");
+    const job = { module: "app", scope: "Suite", testFiles: ["case.ets"], task: "test",
+      kind: scenario === "device" ? "instrument" : "local", frozenBeforeRefactor: scenario !== "unfrozen" };
+    const command = ["hvigor", "test", "-p", "scope=Suite"];
+    const failedCases = [{ suite: "Suite", name: "example", details: "", result: scenario === "error" ? "Error" : "Failure" }];
+    writeJson(path.join(root, "test-results.json"), { plan: path.join(attempt, "plan.json"),
+      status: "FAIL", jobs: [{ ...job, command, status: "FAIL", failedCases }] });
+    const calls: string[] = [];
+    const code = await compareFailedTestJob(root, { jobs: [job] }, async (dir, original, quick) => {
+      calls.push(quick ? "local" : "full");
+      if (quick && scenario === "offline") throw new Error("offline");
+      const report = path.join(dir, "test_result.txt");
+      const name = quick && scenario === "wrong-case" ? "other" : "example";
+      const status = quick && scenario === "failed" ? "FAIL" : "PASS";
+      writeText(report, "class=Suite\ntest=" + name + "\nresult=Success\n");
+      writeJson(path.join(dir, "test-results.json"), { status, jobs: [{ ...original, status,
+        classification: scenario === "timeout" ? "TEST_PHASE_TIMEOUT" : undefined,
+        command: quick && scenario === "different-command" ? ["other"] : command,
+        artifacts: { "test_result.txt": report } }] });
+    }, s => s, true);
+    if (scenario === "timeout") {
+      assert.deepEqual(calls, ["local"]);
+      assert.equal(code, 3);
+      assert.equal(readJson(path.join(root, "test-results.json")).status, "BLOCKED");
+      return;
+    }
+    assert.equal(code, 1);
+    assert.deepEqual(calls, scenario === "proven" ? ["local"] :
+      ["device", "error", "unfrozen"].includes(scenario) ? ["full"] : ["local", "full"]);
+    const result = readJson(path.join(root, "test-results.json"));
+    assert.equal(result.status, "FAIL");
+    assert.equal(result.classification, "INTRODUCED_TEST_FAILURE");
+    assert.equal(result.jobs[0].baselineComparison.mode, scenario === "proven" ? "local-replay" : undefined);
+  });
+}
+
 test("基线准备错误和持久化文件均脱敏", async (t) => {
   const root = fixture(t),
     attempt = path.join(root, "test-attempts", "current");

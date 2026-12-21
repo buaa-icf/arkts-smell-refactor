@@ -379,6 +379,24 @@ test("the batch emits only refactor timing even when a host fails after readines
   assert.deepEqual(summary.timing, { refactorStart: "workspace-ready", end: "rollback-verified", withinLimit: 0 });
 });
 
+test("exhausted connection recovery keeps the failure and continues only after verified rollback", async t => {
+  const { runBatch } = await import(moduleUrl);
+  const f = fixture(t);
+  await runBatch([...f.args, "--native-ui"], { ...f.host, async runDevecoCase() {
+    return { code: 0, incomplete: true, connectionRetriesExhausted: true, skillLoaded: true,
+      timing: { connectionRetries: 1 }, treeStopped: true };
+  } });
+  const summary = f.result("summary.json");
+  assert.equal(summary.results.length, 3);
+  assert.equal(summary.stopReason, null);
+  for (const result of summary.results) {
+    assert.equal(result.verdict, "BLOCKED");
+    assert.equal(result.connectionRetries, 1);
+    assert.equal(result.withinLimit, false);
+    assert.equal(result.rollbackVerified, true);
+  }
+});
+
 test("a cancelled DevEco session is recorded after rollback and does not stop independent samples", async t => {
   const { runBatch } = await import(moduleUrl);
   const f = fixture(t);

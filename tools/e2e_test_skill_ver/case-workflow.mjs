@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { liveScanMatches, matchingFindings, ownedRuns, reproduceFinding } from "./case-evidence.mjs";
-import { recordWorkspaceReady } from "./case-timing.mjs";
+import { recordWorkspaceReady, readWorkspaceReady, editBudget } from "./case-timing.mjs";
 import { matchesFragmentIssue, verifyFragmentImport } from "./source-fragments.mjs";
 
 const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
@@ -77,6 +77,21 @@ export async function validateCase(workspace, invoke, closeWhenReady) {
   return { ...outcome, ...closed };
 }
 
+function withBudget(dir, spec, outcome) {
+  if (!spec.refactorLimitMs || !(outcome.verdict === "READY" || outcome.repairEligible)) return outcome;
+  const history = fs.readFileSync(path.join(dir, "case-workflow-timing.jsonl"), "utf8")
+    .trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+  const budget = editBudget(spec.refactorLimitMs, readWorkspaceReady(dir), history);
+  if (!budget) return outcome;
+  const seconds = ms => Math.floor(ms / 1000);
+  const budgetNote = "计分剩余约 " + seconds(budget.remainingMs) + " 秒，预留完整验收约 " +
+    seconds(budget.reserveMs) + " 秒。本轮建议在 " + seconds(budget.editMs) + " 秒内完成修改。" +
+    (budget.urgent ? "时间紧，立即围绕已知阻断项做最小完整修复，不重复规划。" :
+      "先定位关键差异，选择一个能保留行为的方案并直接编辑，避免反复比较替代方案。") +
+    "完成后简短交回，仍须正式验收。";
+  return { ...outcome, budget, budgetNote };
+}
+
 async function run(command, workspaceId) {
   const specPath = process.env.ARKTS_BATCH_WORKFLOW_SPEC;
   const project = process.env.ARKTS_BATCH_PROJECT_ROOT;
@@ -130,12 +145,13 @@ async function run(command, workspaceId) {
       throw new Error("批测标注文件不属于当前样例");
     const outcome = await startCase(spec, invoke);
     if (outcome.verdict === "READY") recordWorkspaceReady(dir, outcome.workspaceId);
-    return outcome;
+    return withBudget(dir, spec, outcome);
   }
   if (!["validate", "submit", "close"].includes(command) || !workspaceId)
     throw new Error("需要 start，或 submit/validate/close 加工作区 ID");
   const workspace = findWorkspace({ dir, runs, project, recoveryToken }, workspaceId);
-  return command === "close" ? closeCase(workspace, invoke) : validateCase(workspace, invoke, command === "submit");
+  return command === "close" ? closeCase(workspace, invoke) :
+    withBudget(dir, spec, await validateCase(workspace, invoke, command === "submit"));
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

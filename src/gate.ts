@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { prepareHvigorCache } from "./hvigor_cache.js";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
@@ -31,6 +32,7 @@ import {
   syncProductionChanges,
 } from "./workspace.js";
 import { buildTestPlan, freezeTestPlan } from "./test_plan.js";
+import { selectTestEndpoint } from "./device_diagnostics.js";
 import { resultEvidence, runTestPlan } from "./test_execution.js";
 import { compareFailedTestJob, singleTestDevice } from "./test_baseline.js";
 import { writeTestState } from "./test_progress.js";
@@ -251,6 +253,10 @@ export async function devecoBuildGate(
   if (withoutDaemon) disableValidationDaemon(workspace);
   const command = [process.execPath, cli.entry, ...scope.args];
   const captureDir = path.join(taskDir, "build-toolchain", runId);
+  if (process.env.ARKTS_HVIGOR_SEED) {
+    const cache = await prepareHvigorCache(workspace, process.env).catch(() => "unavailable");
+    console.log("HVIGOR_OFFLINE_CACHE " + cache);
+  }
   const buildEnv = captureEnvironment(captureDir);
   console.log(
     `BUILD_ENGINE devecocli version=${cli.version}; cwd=${workspace}`,
@@ -513,9 +519,19 @@ export async function hvigorGate(
   }
   if (plan) {
     const launcher = sharedToolchain ? [sharedToolchain.node, sharedToolchain.hvigor] : hvigorLauncher(hvigor);
-    const env = executionEnv;
+    const env: NodeJS.ProcessEnv = { ...executionEnv };
     let instrumentEnv: NodeJS.ProcessEnv | undefined;
     const unsigned = signing.report.status === "UNSIGNED_EMULATOR";
+    if (signingOptions.required && signingOptions.hdc) {
+      const modules = plan.jobs.filter((job: Json) => job.kind === "instrument").map((job: Json) => job.modulePath);
+      const selection = await selectTestEndpoint(signingOptions.hdc, workspace, env, modules, unsigned);
+      if (selection) {
+        writeJson(path.join(taskDir, "test-abi.json"), selection);
+        if (selection.port) env.OHOS_HDC_SERVER_PORT = selection.port;
+        if (selection.target) env.ARKTS_TEST_DEVICE = selection.target;
+      }
+      env.ARKTS_TEST_HDC = signingOptions.hdc;
+    }
     if (unsigned) {
       try { instrumentEnv = unsignedTestEnvironment(sharedToolchain?.hvigor ?? hvigor, signingOptions.hdc, env); }
       catch (error) {
@@ -528,7 +544,10 @@ export async function hvigorGate(
       ? await singleTestDevice(signingOptions.hdc, workspace, env) : null;
     const testPlan = plan;
     let code = await runTestPlan(taskDir, workspace, testPlan, launcher, env, signing.redact, instrumentEnv);
-    if (code === 1 && !baselineWorkspace) code = await compareFailedTestJob(taskDir, testPlan, async (directory, job) => {
+    const localOhpm = sharedToolchain && officialCliEntry && process.env.ARKTS_BATCH_RECOVERY_TOKEN
+      ? path.resolve(path.dirname(sharedToolchain.hvigor), "../../ohpm/bin", process.platform === "win32" ? "ohpm.bat" : "ohpm")
+      : undefined;
+    if (code === 1 && !baselineWorkspace) code = await compareFailedTestJob(taskDir, testPlan, async (directory, job, localOnly) => {
       if (job.kind === "instrument" && (!device || device !== await singleTestDevice(signingOptions.hdc, workspace, env)))
         throw new Error("无法确认候选与基线使用同一台测试设备");
       // Copy the signed project configuration. Keep the baseline and its artifacts out of the candidate.
@@ -536,7 +555,14 @@ export async function hvigorGate(
       try {
         const restored = restoreBuildBaseline(taskDir, source, baselineWorkspace);
         writeJson(path.join(directory, "restoration.json"), restored);
-        if (sharedToolchain && officialCliEntry) {
+        if (localOnly && localOhpm) {
+          disableValidationDaemon(baselineWorkspace);
+          const installed = await runCommand([localOhpm, "install"], {
+            cwd: baselineWorkspace, env: executionEnv, timeoutSeconds: 30,
+          });
+          writeText(path.join(directory, "prepare.log"), signing.redact(installed.output));
+          if (installed.code !== 0) throw new Error("本地测试基线依赖准备失败");
+        } else if (sharedToolchain && officialCliEntry) {
           const files = [...restored.restored.map((r: Json) => r.file), ...restored.removedNewFiles];
           const scope = moduleBuildPlan(workspace, files);
           const built = await runCommand([process.execPath, officialCliEntry, ...scope.args], { cwd: baselineWorkspace, env: executionEnv });
@@ -560,7 +586,7 @@ export async function hvigorGate(
           console.warn("TEST_BASELINE_CLEANUP: " + signing.redact(String(error)));
         }
       }
-    }, signing.redact);
+    }, signing.redact, !!localOhpm && isFile(localOhpm));
     signing.report.verification =
       signingOptions.required && code === 0
         ? "DEVICE_TEST_EXECUTION_CONFIRMED"

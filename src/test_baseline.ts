@@ -92,8 +92,9 @@ export function compareTestOutcomes(
 export async function compareFailedTestJob(
   taskDir: string,
   plan: Json,
-  replay: (directory: string, job: Json) => Promise<void>,
+  replay: (directory: string, job: Json, localOnly?: boolean) => Promise<void>,
   redact: (text: string) => string,
+  localReplayAvailable = false,
 ): Promise<number> {
   const results = readJson(path.join(taskDir, "test-results.json"));
   const failed = results.jobs.at(-1);
@@ -119,6 +120,49 @@ export async function compareFailedTestJob(
   };
   results.status = "RUNNING";
   saveTestResults(taskDir, results);
+  // A fresh local test already compiles the restored sources. Its only possible
+  // shortcut is to confirm a candidate failure, never to pass or waive a test.
+  const quick = localReplayAvailable && original.kind === "local" && original.task === "test" &&
+    failed.classification !== "TEST_SOURCE_COMPILE_FAILURE" && original.frozenBeforeRefactor === true &&
+    original.scope && original.testFiles?.length &&
+    failed.failedCases?.length && failed.failedCases.every((c: Json) => c.result === "Failure") &&
+    Array.isArray(failed.command) && failed.command.length > 0;
+  let probe: Json | undefined;
+  if (quick) {
+    const local = path.join(directory, "local-replay");
+    const manifest = path.join(local, "test-results.json");
+    const started = performance.now();
+    try {
+      await replay(local, original, true);
+      const result = readJson(manifest), job = result.jobs[0];
+      if (job?.classification === "TEST_PHASE_TIMEOUT" || result.status === "RUNNING") {
+        failed.baselineComparison = { classification: "TEST_BASELINE_INTERRUPTED", manifest };
+        results.classification = "TEST_BASELINE_INTERRUPTED";
+        results.status = "BLOCKED";
+        results.reason = "本地原始测试超时或未结束，停止重复构建";
+        saveTestResults(taskDir, results);
+        return 3;
+      }
+      const same = result.jobs.length === 1 && result.status === "PASS" && job.status === "PASS" &&
+        job.module === failed.module && job.kind === failed.kind && job.scope === failed.scope &&
+        JSON.stringify(job.testFiles) === JSON.stringify(original.testFiles) &&
+        JSON.stringify(job.command) === JSON.stringify(failed.command);
+      if (same && compareTestOutcomes(failed, job, local) === "INTRODUCED_TEST_FAILURE") {
+        failed.baselineComparison = { classification: "INTRODUCED_TEST_FAILURE", manifest,
+          status: job.status, mode: "local-replay", elapsedMs: Math.round(performance.now() - started) };
+        results.status = "FAIL";
+        results.classification = "INTRODUCED_TEST_FAILURE";
+        results.reason = failed.reason;
+        saveTestResults(taskDir, results);
+        console.log("TEST_BASELINE INTRODUCED_TEST_FAILURE mode=local-replay");
+        return 1;
+      }
+      probe = { manifest, status: result.status };
+    } catch (error) {
+      probe = { reason: redact(String(error)) };
+    }
+    console.log("TEST_BASELINE_LOCAL_FALLBACK");
+  }
   try {
     await replay(directory, original);
     const manifest = path.join(directory, "test-results.json");
@@ -137,6 +181,7 @@ export async function compareFailedTestJob(
       reason: redact(String(error)),
     };
   }
+  if (probe) failed.baselineComparison.localReplay = probe;
   const classification = failed.baselineComparison.classification;
   results.classification = classification;
   results.status =

@@ -6,6 +6,7 @@ import { fixture, goodConfig } from "./helpers.js";
 import type { Json } from "../src/models.js";
 import { hash, readJson, readText, writeJson, writeText } from "../src/utils.js";
 import { BridgeContext, BridgeError, snapshot } from "../src/ide/common.js";
+import { serveRequest } from "../src/ide_bridge.js";
 import { normalizeIssues } from "../src/ide/scan.js";
 import { prepareCandidate, checkCandidate, copyArtifacts, validateCandidate, validateApplied, runPipelineLogged, pipelineConfig } from "../src/ide/candidates.js";
 import { openWorkspace, validateWorkspace } from "../src/ide/external_workspace.js";
@@ -52,10 +53,31 @@ function setup(t: TestContext, platformVerification = false) {
 const code = (expected: string) => (error: unknown) => error instanceof BridgeError && error.code === expected;
 const pass = async () => ({ verdict: "PASS", steps: [{ name: "review-agent", status: "PASS", duration_seconds: 0 }] });
 
+test("an empty repair fails without deferring batch cleanup or consuming a validation", async t => {
+  const f = setup(t);
+  f.edit();
+  await f.validate(pass);
+  writeText(f.editFile, source);
+  const events: Json[] = [];
+  const status = await serveRequest({
+    protocolVersion: 1, requestId: "empty-repair", method: "task.validateWorkspace",
+    config: f.config, projectRoot: f.root, params: { workspaceId: f.opened.workspaceId },
+  }, { scanner: path.join(f.base, "scanner.cjs"), output: event => events.push(event) });
+  const error = events.at(-1)!.error;
+  assert.equal(status, 2);
+  assert.equal(error.code, "NO_CHANGES");
+  assert.ok(!error.cleanup.deferred);
+  const run = events.find(e => e.event === "run.started")!.data.runDirectory;
+  assert.equal(readJson(path.join(run, "session.json")).state, "FAILED");
+  assert.ok(!readJson(path.join(run, "cache-cleanup.json")).deferred);
+  assert.equal(readJson(path.join(f.openRun, "workspace.json")).validations, 1);
+});
+
 test("external workspace exposes no tests and freezes original test identity before editing", async t => {
   const f = setup(t), baseline = snapshot(f.root);
   assert.equal(fs.existsSync(path.join(f.opened.editDirectory, "entry/src/test")), false);
   assert.ok(readText(f.opened.promptFile).includes(f.opened.editDirectory));
+  assert.match(readText(f.opened.promptFile), /原样复用读取成功的完整路径/);
   assert.equal(readText(f.opened.promptFile).includes(path.join(f.openRun, "staging")), false);
   assert.equal(readText(f.opened.promptFile).includes(path.join(f.prepareRun, "staging")), false);
   const frozen = readJson(path.join(f.openRun, "backend/baseline-test-plan.json"));
@@ -317,6 +339,17 @@ test("concurrent validation is rejected and edits during validation invalidate t
   assert.equal(readText(f.target), source);
 });
 
+test("final sealing still rejects changes to the original or frozen baseline during the gates", async t => {
+  for (const original of [false, true]) {
+    const f = setup(t);
+    f.edit();
+    await assert.rejects(f.validate(async () => {
+      writeText(original ? f.target : path.join(f.prepareRun, "baseline", name), "changed after freeze");
+      return pass();
+    }), code(original ? "BASELINE_CHANGED" : "CANDIDATE_CHANGED"));
+  }
+});
+
 test("verification cannot seal a candidate if the validator changes its source", async t => {
   const f = setup(t);
   f.edit();
@@ -408,4 +441,17 @@ test("junctions or symbolic links cannot redirect external edits", async t => {
   }
   f.edit();
   await assert.rejects(f.validate(pass), code("PATH_OUTSIDE_ROOT"));
+});
+
+test("external validation discards new DevEco tool output but still rejects config edits", async t => {
+  const f = setup(t);
+  writeText(path.join(f.opened.editDirectory, ".deveco/tool-output/out_demo/s0.txt"), "output");
+  writeText(path.join(f.opened.editDirectory, ".deveco/.gitignore"), "tool-output/");
+  await assert.rejects(f.validate(pass), code("NO_CHANGES"));
+  f.edit();
+  const response = await f.validate(pass);
+  assert.deepEqual(response.candidate.changes.map((change: Json) => change.relativePath), [name]);
+  assert(!fs.existsSync(path.join(response.runDirectory, "staging", path.basename(f.root), ".deveco")));
+  writeText(path.join(f.opened.editDirectory, ".deveco/config.json"), "{}");
+  await assert.rejects(f.validate(pass), code("INVALID_INPUT"));
 });

@@ -16,7 +16,7 @@ import {
   validatePolicy,
 } from "./ide/common.js";
 import { normalizeIssues, scan, smellCandidateGate } from "./ide/scan.js";
-import { openWorkspace, validateWorkspace } from "./ide/external_workspace.js";
+import { openWorkspace, SubmissionRejected, validateWorkspace } from "./ide/external_workspace.js";
 import { assertTaskOpen, cleanupAttempt, finishTask, lockOperation } from "./ide/lifecycle.js";
 import {
   checkCandidate,
@@ -227,7 +227,11 @@ export async function serveRequest(
     return 0;
   } catch (error) {
     const e = error as Error;
-    const cacheCleanup = cleanup(false);
+    // A rejected submission still fails. Only a known pre-launch rejection can
+    // skip the process-liveness safeguard, never an error from a running gate.
+    const rejectedBeforeLaunch = request?.method === "task.validateWorkspace" &&
+      error instanceof SubmissionRejected && !!run && !fs.existsSync(path.join(run, "external-submission.json"));
+    const cacheCleanup = cleanup(rejectedBeforeLaunch);
     if (run && isFile(path.join(run, "session.json"))) {
       const session = readJson(path.join(run, "session.json"));
       writeJson(path.join(run, "session.json"), {

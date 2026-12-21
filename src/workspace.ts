@@ -33,6 +33,11 @@ const DISPOSABLE = new Set([
   "package-lock.json",
   "pnpm-lock.yaml",
 ]);
+// DevEco may spill long tool responses into the root of its edit copy.
+// Callers must still reject modifications to pre-existing files.
+export function isDevEcoToolOutput(name: string): boolean {
+  return name === ".deveco/.gitignore" || name.startsWith(".deveco/tool-output/");
+}
 export function productionKind(p: string): "source" | "resource" | null {
   const s = "/" + p.replaceAll("\\", "/").toLowerCase();
   if (isTest(p)) return null;
@@ -238,7 +243,7 @@ export function syncProductionChanges(
       throw new Error("变更文件越界");
     if (GENERATED.has(name) || (isFile(to) && hash(file) === hash(to)))
       continue;
-    if (DISPOSABLE.has(name)) {
+    if (DISPOSABLE.has(name) || (isDevEcoToolOutput(r) && !fs.existsSync(to))) {
       discarded.push(r);
       continue;
     }

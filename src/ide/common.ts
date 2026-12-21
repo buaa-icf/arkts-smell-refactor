@@ -153,7 +153,8 @@ export function allowedProduction(name: string): boolean {
   );
 }
 function visitProject(root: string, onDirectory: (name: string) => void, onFile: (name: string, file: string) => void): void {
-  const base = fs.realpathSync(root);
+  // Resolve in one native lookup per entry instead of walking every ancestor in JS.
+  const base = fs.realpathSync.native(root);
   function visit(dir: string): void {
     for (const entry of fs
       .readdirSync(dir, { withFileTypes: true })
@@ -165,7 +166,7 @@ function visitProject(root: string, onDirectory: (name: string) => void, onFile:
           "PATH_OUTSIDE_ROOT",
           "候选工程不支持符号链接或 junction：" + p,
         );
-      if (!within(p, base) || !within(fs.realpathSync(p), base))
+      if (!within(p, base) || !within(fs.realpathSync.native(p), base))
         throw new BridgeError("PATH_OUTSIDE_ROOT", "项目条目越界：" + p);
       const name = relative(p, root);
       if (entry.isDirectory()) {

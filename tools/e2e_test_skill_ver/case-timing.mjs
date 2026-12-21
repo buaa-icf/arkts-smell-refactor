@@ -10,6 +10,18 @@ export function refactorLimitMs(finding) {
   return (short ? 7 : 15) * 60_000;
 }
 
+// Advisory only. Never shorten a session, grant extra scoring time, or skip a gate.
+export function editBudget(limitMs, ready, history = [], now = process.hrtime.bigint()) {
+  if (!ready || !Number.isSafeInteger(limitMs) || limitMs <= 0 || now < ready.clockNs) return;
+  const remainingMs = Math.max(0, limitMs - Math.ceil(Number(now - ready.clockNs) / 1e6));
+  const samples = history.filter(x => x.action === "validate-workspace" &&
+    Number.isFinite(x.durationMs) && x.durationMs > 0).map(x => x.durationMs);
+  const reserveMs = Math.max(Math.ceil(limitMs / 4), ...samples.map(ms => Math.ceil(ms * 1.1)));
+  const available = Math.max(0, remainingMs - reserveMs);
+  const editMs = Math.min(available, Math.ceil(limitMs / 4));
+  return { remainingMs, reserveMs, editMs, urgent: available < limitMs / 10 };
+}
+
 export function recordWorkspaceReady(directory, workspaceId) {
   if (!workspaceIdPattern.test(workspaceId)) throw new Error("无法确认就绪工作区的 ID");
   // The workflow and the runner use the same host's monotonic clock.

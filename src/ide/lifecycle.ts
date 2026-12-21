@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { isDevEcoToolOutput } from "../workspace.js";
 import { batchRecoveryOwner } from "../batch_owner.js";
 import { acquireOwnedLock } from "../owned_lock.js";
 import path from "node:path";
@@ -42,7 +43,7 @@ export function cleanupAttempt(run: string, method: string, completed: boolean, 
     writeJson(path.join(run, "cache-cleanup.json"), { ...deferred, updatedAt: new Date().toISOString() });
     return deferred;
   }
-  merge(result, cleanupTaskCaches(path.join(run, "backend")));
+  if (fs.existsSync(path.join(run, "backend"))) merge(result, cleanupTaskCaches(path.join(run, "backend")));
   if (completed && (isFile(path.join(run, "candidate.json")) || method === "task.validateApplied")) {
     const copies = ["staging", "backend/external-edits"];
     const backend = path.join(run, "backend");
@@ -60,7 +61,8 @@ function archiveDraft(run: string, workspace: Json): void {
   const edit = safePath(run, path.join(run, "edit"));
   if (!fs.existsSync(edit)) return;
   const current = snapshot(edit), baseline = workspace.editBaseline ?? {};
-  const changed = Object.keys(current).filter(name => current[name] !== baseline[name]);
+  const changed = Object.keys(current).filter(name => current[name] !== baseline[name] &&
+    (Object.hasOwn(baseline, name) || !isDevEcoToolOutput(name)));
   const deleted = Object.keys(baseline).filter(name => !(name in current));
   if (!changed.length && !deleted.length) return;
   assertUnlinkedPath(path.join(run, "draft"));
@@ -146,7 +148,7 @@ export function finishTask(ctx: BridgeContext, taskHandle: string): Json {
         result.warnings.push(`未封存的失败副本已保留：${run}`);
       }
       merge(result, cleanupRunCopies(run, copies));
-      merge(result, cleanupTaskCaches(path.join(run, "backend")));
+      if (fs.existsSync(path.join(run, "backend"))) merge(result, cleanupTaskCaches(path.join(run, "backend")));
     }
     result.retained.push(path.join(preparedRun, "baseline"));
     const response = { taskHandle, state: "FINISHED", runDirectory: preparedRun, ...result };

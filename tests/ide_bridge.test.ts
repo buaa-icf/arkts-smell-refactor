@@ -538,6 +538,33 @@ test("clone gate accepts only verified unchanged baseline pairs outside the sele
   scannerFixture(f, "success", { baseline, candidate: report([[5, 6, 4, 5]]) });
   assert.equal(await smellCandidateGate(ctx, dir, stage, base), 1);
 });
+test("clone gate verifies missing baseline windows only outside target methods with intact peers", async t => {
+  const f = setup(t), left = f.record.filePath, right = "entry/src/main/ets/Second.ets";
+  const report = (a: number, b: number, method: string) => [{filePath:left, messages:[{
+    line:a, rule:"@extrulesproject/code-clone-fragment-check",
+    message:"Code Clone Type-2 (different classes): Page.ets > First." + method + "():" + a + "-" + (a+1) +
+      " is similar to " + right + " > Second." + method + "():" + b + "-" + (b+1) + ".",
+  }]}];
+  const source = (owner:string) => "class " + owner +
+    " {\n  work() {\n    run();\n    next();\n  }\n  other() {\n    before();\n    after();\n  }\n}\n";
+  writeText(f.target,source("First"));
+  writeText(path.join(f.root,right),source("Second"));
+  const [selected] = normalizeIssues(report(3,3,"work"),f.root);
+  const run = f.ctx.createRun("task.prepare");
+  prepareCandidate(f.ctx,{issue:selected},run);
+  const dir = path.join(run,"backend"), stage = readJson(path.join(dir,"task.json")).project_root;
+  const base = path.join(run,"baseline"), ctx = new BridgeContext(f.config,stage,f.scanner,()=>{});
+  writeText(path.join(stage,left),"// shifted\n"+source("First"));
+  scannerFixture(f,"success",{baseline:[],candidate:report(8,7,"other")});
+  assert.equal(await smellCandidateGate(ctx,dir,stage,base),0);
+  assert.equal(readJson(path.join(dir,"smell-evidence.json")).unchangedMembers.length,1);
+  scannerFixture(f,"success",{baseline:[],candidate:report(4,3,"work")});
+  assert.equal(await smellCandidateGate(ctx,dir,stage,base),1);
+  writeText(path.join(stage,right),source("Second").replace("before();","altered();"));
+  scannerFixture(f,"success",{baseline:[],candidate:report(8,7,"other")});
+  assert.equal(await smellCandidateGate(ctx,dir,stage,base),1);
+});
+
 test("actual candidate runner orchestrates controlled child tools, progress and review in staging only", async (t) => {
   const f = setup(t),
     p = prepare(f),

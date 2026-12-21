@@ -171,7 +171,7 @@ export interface SigningPreparation {
   redact: (text: string) => string;
 }
 const signingActions: Record<string, string> = {
-  UNSIGNED_EMULATOR_NOT_CONFIRMED: "无签名设备测试需要恰好一个可识别的 HarmonyOS 模拟器。请断开其他设备并检查本次 SDK 的 hdc。",
+  UNSIGNED_EMULATOR_NOT_CONFIRMED: "无签名设备测试需要恰好一个已就绪的 HarmonyOS 模拟器。请检查启动状态、本次 SDK 的 hdc 和其他设备连接。",
   HDC_UNAVAILABLE: "未找到可用 hdc；请检查本次 DevEco Studio/SDK 工具路径或 PATH。已有签名无需因此重新生成。",
   HDC_LIST_FAILED: "hdc list targets 执行失败；请检查 HDC 工具、服务和设备连接。",
   HDC_LIST_TIMEOUT: "读取设备列表超时；请检查 HDC 服务和设备连接后重试。",

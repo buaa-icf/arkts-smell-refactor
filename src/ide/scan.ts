@@ -27,7 +27,7 @@ import {
   smellScanFiles,
   symbolMatches,
 } from "../smell.js";
-import { ownerAtLine } from "../analysis/source.js";
+import { ownerAtLine, symbolRegion } from "../analysis/source.js";
 import {
   BridgeContext,
   BridgeError,
@@ -436,6 +436,7 @@ export async function smellCandidateGate(
       reportPath: response.reportPath,
       scannedFiles: response.scannedFiles,
       remaining: remaining.length,
+      unchangedMembers: [...retained].filter(issue => issue.memberProof).map(issue => issue.memberProof),
       ...(retained.size ? {
         unchangedBaselineClones: retained.size,
         baselineReportPath: path.join(run, "baseline", "scan", "issuesReport.json"),
@@ -453,8 +454,20 @@ export async function smellCandidateGate(
   }
 }
 
-/** A report can skip an unrelated pre-existing pair only if both complete
- * ranges map to unchanged source and the frozen project reports that pair. */
+// An overlapping window may be absent from the baseline scanner report.
+export function intactCloneMember(before: string, after: string, symbol: string,
+  oldStart: number, newStart: number, length: number): boolean {
+  if (!/^[\w$]+\.[\w$]+$/.test(symbol) || length < 1) return false;
+  const a = symbolRegion(before, symbol), b = symbolRegion(after, symbol);
+  const offset = oldStart - a.startLine;
+  if (!a.located || !b.located || !a.text || a.text !== b.text || offset < 0 ||
+      newStart - b.startLine !== offset || offset + length > a.text.split("\n").length) return false;
+  const fragment = a.text.split("\n").slice(offset, offset + length).join("\n");
+  return !!fragment.trim() && [before, after].every(text =>
+    text.indexOf(fragment) !== -1 && text.indexOf(fragment) === text.lastIndexOf(fragment));
+}
+
+/** Never exempt a target overlap or a changed line. */
 async function unchangedCloneNeighbors(
   ctx: BridgeContext, task: ReturnType<typeof taskFromJson>, source: string, baseline: string,
   files: string[], issues: Json[], run: string,
@@ -520,8 +533,27 @@ async function unchangedCloneNeighbors(
       present.add(pairKey([issue.filePath, issue.startLine, issue.endLine],
         [relative(peer.filePath, baseline), peer.startLine, peer.endLine]));
     }
-    for (const [issue, key] of candidates)
-      if (present.has(key)) retained.add(issue);
+    for (const [issue, key] of candidates) {
+      if (present.has(key)) { retained.add(issue); continue; }
+      const message = String(issue.rawMessage.message);
+      const names = [...message.matchAll(/>\s*([\w$]+\.[\w$]+)\(\):(\d+)-(\d+)/g)];
+      const peer = issue.relatedTargets[0];
+      if (names.length !== 2 || issue.absolutePath === peer.filePath) continue;
+      const proof = [issue, peer].map((side, i) => {
+        const file = i ? peer.filePath : issue.absolutePath;
+        const original = originalRange(file, side.startLine, side.endLine);
+        if (!original || Number(names[i][2]) !== side.startLine || Number(names[i][3]) !== side.endLine)
+          return;
+        const name = names[i][1];
+        if (intactCloneMember(readText(baselineFiles.get(file)!), readText(file), name,
+            original[1], side.startLine, side.endLine - side.startLine + 1))
+          return { original, name, start: side.startLine, end: side.endLine };
+      });
+      if (proof.every(Boolean)) {
+        issue.memberProof = proof;
+        retained.add(issue);
+      }
+    }
   } catch (error) {
     console.warn("SMELL_BASELINE_UNAVAILABLE: " + String(error));
   }

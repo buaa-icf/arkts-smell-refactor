@@ -5,10 +5,11 @@ import { taskFromJson } from "../models.js";
 import { batchRecoveryOwner } from "../batch_owner.js";
 import { acquireOwnedLock } from "../owned_lock.js";
 import { copyFile, hash, isTest, readJson, readText, writeJson, writeText } from "../utils.js";
-import { freshCopy, syncProductionChanges } from "../workspace.js";
+import { freshCopy, isDevEcoToolOutput, syncProductionChanges } from "../workspace.js";
 import { normalizeAgentPromptPaths } from "../gate.js";
 import { buildFailureReport } from "../runner.js";
 import { buildRepairPrompt } from "../prompts.js";
+import { recurringEnvyAdvice } from "../analysis/feature_envy.js";
 import { longMethodStructure } from "../analysis/long_method_structure.js";
 import { assertTaskOpen } from "./lifecycle.js";
 import {
@@ -31,6 +32,7 @@ function unchanged(ctx: BridgeContext, preparedRun: string, prepared: Json): voi
 
 function editPrompt(text: string, taskDir: string, stage: string, edit: string): string {
   return `本次由外层对话安排重构/返修。唯一允许编辑的目录：${edit}\n` +
+    "编辑已有文件时原样复用读取成功的完整路径。若目录被拒绝或不存在，先对照上面的目录逐字核对路径，只在该目录内纠正，不能改用其他副本或申请扩大权限。\n" +
     "只修改该目录中的生产源码与本任务必要资源，不编辑原工程、冻结基线、测试或验证材料。完成后交回外层，由外层调用 validate-workspace 验收，不自行再次启动重构流水线。\n\n" +
     normalizeAgentPromptPaths(text, readJson(path.join(taskDir, "task.json")), stage);
 }
@@ -83,6 +85,9 @@ export function openWorkspace(ctx: BridgeContext, params: Json, run: string): Js
     scanScope: prepared.scanScope, maxRepairAttempts: MAX_VALIDATIONS - 1 };
 }
 
+/** Synchronous submission rejection, before starting a validator or any subprocess. */
+export class SubmissionRejected extends BridgeError {}
+
 /** Snapshot external edits, run the existing gates/reviewer, and freeze a regular shared candidate. */
 export async function validateWorkspace(
   ctx: BridgeContext, params: Json, run: string, runner: PipelineRunner = runPipelineLogged,
@@ -128,10 +133,11 @@ export async function validateWorkspace(
       throw new BridgeError("CANDIDATE_CHANGED", "工作区的冻结基线或选测/风险材料已变化");
     const submitted = snapshot(edit),
       deleted = Object.keys(workspace.editBaseline).filter(name => !(name in submitted)),
-      changed = Object.keys(submitted).filter(name => submitted[name] !== workspace.editBaseline[name]);
+      changed = Object.keys(submitted).filter(name => submitted[name] !== workspace.editBaseline[name] &&
+        (Object.hasOwn(workspace.editBaseline, name) || !isDevEcoToolOutput(name)));
     if (deleted.length || changed.some(name => !allowedProduction(name)))
-      throw new BridgeError("INVALID_INPUT", "编辑副本包含测试、配置、删除或其他非生产修改，未执行验收");
-    if (!changed.length) throw new BridgeError("NO_CHANGES", "编辑副本没有生产修改，未执行验收");
+      throw new SubmissionRejected("INVALID_INPUT", "编辑副本包含测试、配置、删除或其他非生产修改，未执行验收");
+    if (!changed.length) throw new SubmissionRejected("NO_CHANGES", "编辑副本没有生产修改，未执行验收");
     const overlay = Object.fromEntries(changed.map(name => [name, submitted[name]]));
     for (const name of changed) copyFile(safePath(edit, path.join(edit, name)), path.join(incoming, name));
     if (!same(snapshot(incoming), overlay) || !same(snapshot(edit), submitted))
@@ -149,7 +155,7 @@ export async function validateWorkspace(
         Object.keys(frozenSource).some(name => !Object.hasOwn(overlay, name) && !Object.hasOwn(prepared.baselineFiles, name)))
       throw new BridgeError("CANDIDATE_CHANGED", "验收副本在外层编辑范围之外发生变化");
     if (same(frozenSource, prepared.baselineFiles))
-      throw new BridgeError("NO_CHANGES", "保留原源码格式后没有生产修改，未执行验收");
+      throw new SubmissionRejected("NO_CHANGES", "保留原源码格式后没有生产修改，未执行验收");
     const plan = pipelineConfig(ctx, taskDir, "validate", path.join(preparedRun, "baseline"));
     plan.overlapReview = prepared.platformVerification === true;
     plan.agentPolicy = { ...plan.agentPolicy, editingOwner: "external", externalAttempt: attempt };
@@ -170,9 +176,12 @@ export async function validateWorkspace(
     const evidenceAfter = snapshot(taskDir);
     if (Object.entries(protectedEvidence).some(([name, digest]) => evidenceAfter[name] !== digest))
       throw new BridgeError("CANDIDATE_CHANGED", "验收期间冻结任务、选测或修改证据已变化，本轮结果不能封存");
-    if (!same(snapshot(stage), frozenSource) || !same(snapshot(edit), submitted))
+    if (!same(snapshot(edit), submitted))
       throw new BridgeError("WORKSPACE_CHANGED", "验收期间源码或编辑副本变化，本轮结果不能封存，请停止编辑后重试");
-    unchanged(ctx, preparedRun, prepared);
+    // freezeCandidate performs the final full stage, original and configuration
+    // checks together. Keep the independent frozen baseline verification here.
+    if (!same(snapshot(path.join(preparedRun, "baseline")), prepared.baselineFiles))
+      throw new BridgeError("CANDIDATE_CHANGED", "冻结工程基线已变化");
     const task = taskFromJson(readJson(path.join(taskDir, "task.json"))),
       terminal: CommandResult[] = result.attempts?.at(-1)?.steps ?? result.steps ?? [],
       failed = terminal.find(step => step.status === "FAIL");
@@ -183,11 +192,16 @@ export async function validateWorkspace(
       repairEligible = !!failure.repairable && workspace.validations < MAX_VALIDATIONS;
       if (repairEligible) {
         repairPromptFile = path.join(workspaceRun, "prompts", `repair-${attempt + 1}.md`);
+        const recurrence = task.smell_type === "feature-envy"
+          ? recurringEnvyAdvice(workspace.previousSmell ?? {}, failure) : "";
+        if (failure.stage === "smell") workspace.previousSmell = {
+          stage: failure.stage, issues: failure.issues.slice(0, 8).map((row: Json) => ({ reason: row.reason })),
+        };
         writeText(repairPromptFile, editPrompt(buildRepairPrompt(task, readJson(path.join(taskDir, "risk-report.json")),
-          failure, attempt + 1, ctx.config.linterMode ?? "required", prepared.platformVerification ? "platform" : "agent"), taskDir, stage, edit));
+          failure, attempt + 1, ctx.config.linterMode ?? "required", prepared.platformVerification ? "platform" : "agent") + recurrence, taskDir, stage, edit));
       }
     }
-    const response = freezeCandidate(ctx, run, stage, original, preparedRun, prepared, result, prepared.configDigest);
+    const response = freezeCandidate(ctx, run, stage, original, preparedRun, prepared, result, prepared.configDigest, frozenSource);
     Object.assign(response, { workspaceId: workspace.workspaceId, attempt, repairEligible,
       ...(repairPromptFile ? { repairPromptFile } : {}) });
     workspace.lastCandidateId = response.candidate.candidateId;

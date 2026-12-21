@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
+import { setTimeout as delay } from "node:timers/promises";
 import { runCommand } from "./process.js";
 
 const coverageSourceSha256 = "a947c57166a2a2e78758704368cb5918263a5bf0cbbb32a88b78c5fc7f1a8d44";
@@ -23,7 +24,45 @@ export async function identifyEmulator(hdc: string, cwd: string, env?: NodeJS.Pr
 }
 
 export async function confirmedEmulator(hdc: string, cwd: string, env?: NodeJS.ProcessEnv): Promise<boolean> {
+  if ((env ?? process.env).ARKTS_BATCH_RECOVERY_TOKEN) {
+    return waitForBatchEmulator(async (args, timeoutSeconds) => {
+      const probe = await runCommand([hdc, ...args], { cwd, env, timeoutSeconds });
+      return probe.code === 0 ? probe.output.trim() : undefined;
+    });
+  }
   return !!await identifyEmulator(hdc, cwd, env);
+}
+
+/** Wait for a cold boot or reconnect, never pick one device out of several. */
+export async function waitForBatchEmulator(
+  probe: (args: string[], timeoutSeconds: number) => Promise<string | undefined>,
+  pause: (ms: number) => Promise<void> = delay,
+  now: () => number = () => performance.now(),
+): Promise<boolean> {
+  const deadline = now() + 45_000;
+  let pinned: string | undefined;
+  const read = (args: string[]) => {
+    const remaining = deadline - now();
+    return remaining > 0 ? probe(args, Math.min(5, remaining / 1000)) : undefined;
+  };
+  while (now() < deadline) {
+    const target = await read(["list", "targets"]);
+    if (target && !/^\[?empty\]?$/i.test(target)) {
+      if (!/^[\w.:-]+$/.test(target) || (pinned && target !== pinned)) return false;
+      pinned = target;
+      const param = (name: string) => read(["-t", target, "shell", "param", "get", name]);
+      const product = await param("const.product.name");
+      if (product && product !== "emulator") return false;
+      if (product === "emulator" && await param("bootevent.boot.completed") === "true") {
+        const confirmed = await read(["list", "targets"]);
+        if (confirmed === target && now() <= deadline) return true;
+        if (confirmed && !/^\[?empty\]?$/i.test(confirmed)) return false;
+      }
+    }
+    const remaining = deadline - now();
+    if (remaining > 0) await pause(Math.min(1500, remaining));
+  }
+  return false;
 }
 
 export function unsignedTestEnvironment(hvigor: string, hdc: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

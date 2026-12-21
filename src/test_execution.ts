@@ -12,6 +12,7 @@ import {
   writeJson,
 } from "./utils.js";
 import { runCommand } from "./process.js";
+import { appBundle, captureCrash, crashInventory, deviceProbe } from "./device_diagnostics.js";
 import { identifyEmulator } from "./emulator_unsigned.js";
 import { orphanedUiTest, restartLocalEmulator, uiTestConnectionError, type TestEmulator } from "./uitest_recovery.js";
 import {
@@ -343,6 +344,10 @@ export async function runTestPlan(
         release = await acquireBatchDevice(lock, taskDir);
         current.deviceWaitMs = Date.now() - queuedAt;
       }
+      if (job.kind === "instrument" && jobEnv.ARKTS_TEST_DEVICE && jobEnv.ARKTS_TEST_HDC) {
+        const target = await deviceProbe(jobEnv.ARKTS_TEST_HDC, workspace, env)(["list", "targets"]);
+        if (target !== jobEnv.ARKTS_TEST_DEVICE) throw new Error("ABI 选定的设备已变化");
+      }
       if (job.kind === "instrument" && jobEnv.ARKTS_UNSIGNED_HDC) {
         const hdc = jobEnv.ARKTS_UNSIGNED_HDC;
         const target = await identifyEmulator(hdc, workspace, env);
@@ -362,6 +367,11 @@ export async function runTestPlan(
       for (const name of ["test_result.txt", "coverage.log", "js_coverage.json"])
         fs.rmSync(path.join(artifacts, name), { force: true });
       current.status = "RUNNING";
+      const hdc = job.kind === "instrument" && (jobEnv.ARKTS_TEST_HDC || jobEnv.ARKTS_UNSIGNED_HDC);
+      const bundle = hdc && appBundle(workspace);
+      const probe = hdc && deviceProbe(hdc, workspace, env);
+      const target = probe && bundle && (emulator?.target ?? await probe(["list", "targets"]));
+      const prior = probe && bundle && target ? await crashInventory(probe, target, bundle) : undefined;
       current.executionStartedAt = new Date().toISOString();
       save();
       const monitor = monitorTestJob(
@@ -439,13 +449,18 @@ export async function runTestPlan(
       }
       const coverage = path.join(artifacts, "coverage.log");
       const canRecover = !!emulator && !monitor.signal.aborted && !run.error && evidence.status !== "PASS";
-      const deviceLog = canRecover && isFile(coverage) ? readText(coverage) : "";
+      const deviceLog = job.kind === "instrument" && evidence.status !== "PASS" && isFile(coverage)
+        ? readText(coverage) : "";
       const failures: HypiumCase[] = evidence.failedCases ?? [];
       const connectionError = canRecover &&
         (failures.length ? failures.every(item => uiTestConnectionError.test(item.details))
           : uiTestConnectionError.test(deviceLog));
       const appDied = /TestFinished-ResultCode:\s*-1\b/.test(deviceLog) &&
         /TestFinished-ResultMsg:\s*App died\b/.test(deviceLog);
+      if ((appDied || evidence.classification === "TEST_APPLICATION_CRASH") && probe && bundle && target) {
+        current.crash = await captureCrash(probe, target, bundle, prior, directory, redactOutput)
+          .catch(() => ({ status: "unavailable" }));
+      }
       if (connectionError) evidence = {
         ...evidence, status: "BLOCKED", classification: "TEST_UITEST_CONNECTION_BUSY",
         reason: "模拟器 UiTest 无法建立 AAMS 连接",

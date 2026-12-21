@@ -226,6 +226,8 @@ export function interruptTestResults(
       job.baselineComparison = {classification: "TEST_BASELINE_INTERRUPTED", reason, endedAt};
       if (typeof results.plan === "string" && within(results.plan, path.join(taskDir, "test-attempts"))) {
         const directory = path.join(path.dirname(results.plan), "baseline");
+          const local = path.join(directory, "local-replay");
+          if (isFile(path.join(local, "test-results.json"))) interruptTestResults(local, reason, classification);
         if (isFile(path.join(directory, "test-results.json"))) interruptTestResults(directory, reason, classification);
       }
     }

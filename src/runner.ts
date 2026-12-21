@@ -33,6 +33,7 @@ import { buildRepairPrompt } from "./prompts.js";
 import { frozenUiFailureEvidence } from "./test_ui.js";
 import { collectReactiveEvidence } from "./reactive_evidence.js";
 import { arkUiEvidenceFile, collectArkUiEvidence } from "./arkui_evidence.js";
+import { movedAccesses } from "./analysis/repair_evidence.js";
 import { residualCloneEvidence } from "./smell.js";
 import { completedPipeReview, finalReviewText, parseReview, formatRetryPrompt, preservesReview } from "./review_output.js";
 import {
@@ -357,10 +358,11 @@ export function buildFailureReport(
       };
     }
   }
-  let cloneEvidence: Json[] = [];
+  let cloneEvidence: Json[] = [], receiverEvidence: string[] = [];
   if (stage === "smell" && isFile(path.join(taskDir, "smell-after.json"))) {
     const findings = readJson(path.join(taskDir, "smell-after.json")) as unknown as Json[];
     cloneEvidence = residualCloneEvidence(task, findings);
+    receiverEvidence = movedAccesses(task, findings);
     issues = findings.map((i) => {
       const normalized = (i.filePath ?? "").replaceAll("\\", "/"),
         r = [...changes]
@@ -462,6 +464,10 @@ export function buildFailureReport(
           changes.some((change) => file.trim() === change || file.trim().endsWith("/" + change.replaceAll("\\", "/"))));
       }
       if (testBaseline) attributable = testBaseline.classification === "INTRODUCED_TEST_FAILURE";
+      for (const job of jobs) {
+        if (job.crash?.status === "captured" && typeof job.crash.summary === "string")
+          log += "\n设备崩溃栈（本轮应用）\n" + job.crash.summary.slice(0, 2400);
+      }
     }
   }
   const repairable =
@@ -505,6 +511,7 @@ export function buildFailureReport(
       : (review.summary ?? failed.reason ?? `${stage} 未通过`),
     changedProductionFiles: changes,
     ...(cloneEvidence.length ? { cloneEvidence } : {}),
+    ...(receiverEvidence.length ? { receiverEvidence } : {}),
     ...(stage === "test" ? { testAttribution, ...(testBaseline ? {testBaseline} : {}) } : {}),
     issues,
     logTail: log,

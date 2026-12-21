@@ -82,15 +82,22 @@ export function analyzeFeatureEnvy(
     .filter((o) => o.start <= region.start && o.end >= region.end)
     .at(-1);
   const typeScope = owner ? code.slice(owner.start, owner.end + 1) : text;
-  const types: Record<string, string> = {};
-  for (const m of (typeScope + "\n" + text).matchAll(
-    /\b(?:let|const|var|private|public|protected)?\s*([A-Za-z_$][\w$]*)\s*:\s*([^=;,)]+)/g,
-  ))
-    types[m[1]] = m[2].trim();
-  for (const m of (typeScope + "\n" + text).matchAll(
-    /\b([A-Za-z_$][\w$]*)\s*=\s*new\s+([A-Za-z_$][\w$]*)/g,
-  ))
-    types[m[1]] = m[2];
+  const types: Record<string, string> = Object.create(null);
+  // A target-local binding takes precedence over names in unrelated methods.
+  for (const scope of [typeScope, text]) {
+    for (const m of scope.matchAll(
+      /\b([A-Za-z_$][\w$]*)[?]?[ \t]*:[ \t]*([A-Za-z_$][\w$.]*(?:\[\])?(?:[ \t]*\|[ \t]*[\w$.]+)*)[ \t]*(?=[=;,\r\n)]|$)/g,
+    )) types[m[1]] = m[2];
+    for (const m of scope.matchAll(
+      /\b([A-Za-z_$][\w$]*)\s*=\s*new\s+([A-Za-z_$][\w$]*)/g,
+    )) types[m[1]] = m[2];
+    for (const m of scope.matchAll(
+      /\b(?:let|const|var)\s+([\w$]+)\s*=\s*(?:this\.)?([\w$]+)\s*\[/g,
+    )) {
+      const array = types[m[2]];
+      if (array?.endsWith("[]")) types[m[1]] = array.slice(0, -2);
+    }
+  }
   const accesses: Record<string, Record<string, number>> = {},
     writes: Record<string, Record<string, number>> = {};
   for (const m of text.matchAll(
@@ -114,7 +121,7 @@ export function analyzeFeatureEnvy(
     counter[m[2]] = (counter[m[2]] ?? 0) + 1;
   }
   for (const m of text.matchAll(
-    /\b(this\.[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)\??\.([A-Za-z_$][\w$]*)\s*(?:[+\-*/%]?=|\+\+|--)/g,
+    /\b(this\.[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)\??\.([A-Za-z_$][\w$]*)\s*(?:[+\-*/%]?=(?!=|>)|\+\+|--)/g,
   )) {
     const c = (writes[m[1]] ??= {});
     c[m[2]] = (c[m[2]] ?? 0) + 1;
@@ -141,20 +148,14 @@ export function analyzeFeatureEnvy(
   const ranked = Object.keys(accesses).sort(
     (a, b) => total(accesses[b]) - total(accesses[a]),
   );
+  const targets = (reported ?? "").split("|").map(s => s.split(":").at(-1)!.trim())
+    .filter(t => /^[\w$]+$/.test(t) && !/^(undefined|null|unknown)$/.test(t));
   const receiver =
-    ranked.find(
-      (r) =>
-        reported &&
-        (reported
-          .split("|")
-          .some((t) =>
-            (types[r.split(".").at(-1)!] ?? "")
-              .toLowerCase()
-              .includes(t.trim().toLowerCase()),
-          ) ||
-          reported.toLowerCase().includes(r.split(".").at(-1)!.toLowerCase()) ||
-          r.toLowerCase().includes(reported.toLowerCase())),
-    ) ??
+    ranked.find(r => {
+      const name = r.split(".").at(-1)!;
+      return targets.some(t => name.toLowerCase() === t.toLowerCase() ||
+        types[name]?.split(/\s*\|\s*/).includes(t));
+    }) ??
     ranked[0] ??
     null;
   const type =

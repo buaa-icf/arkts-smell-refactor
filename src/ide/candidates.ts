@@ -361,6 +361,7 @@ export function freezeCandidate(
   prepared: Json,
   result: Json,
   digest: string,
+  verifiedSubmission?: Record<string, string>,
 ): Json {
   if (configurationDigest(ctx) !== digest)
     throw new BridgeError(
@@ -373,6 +374,8 @@ export function freezeCandidate(
     after = snapshot(stage),
     deleted = Object.keys(before).filter((p) => !(p in after)),
     changed = Object.keys(after).filter((p) => before[p] !== after[p]);
+  if (verifiedSubmission && !same(after, verifiedSubmission))
+    throw new BridgeError("WORKSPACE_CHANGED", "验收期间源码变化，本轮结果不能封存，请停止编辑后重试");
   if (deleted.length || changed.some((p) => !allowedProduction(p)))
     throw new BridgeError(
       "INVALID_INPUT",
@@ -388,6 +391,9 @@ export function freezeCandidate(
         path.join(preparedRun, "baseline", name),
         path.join(run, "content/before", name),
       );
+    if (hash(dest) !== after[name] || (name in before &&
+        hash(path.join(run, "content/before", name)) !== before[name]))
+      throw new BridgeError("CANDIDATE_CHANGED", "封存期间候选或基线内容变化");
     return {
       relativePath: name,
       kind: ("/" + name).includes("/src/main/resources/")

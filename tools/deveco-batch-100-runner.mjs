@@ -442,6 +442,7 @@ async function runCase(selected, setup, signal) {
       info.devecoRunDurationMs = Math.round(performance.now() - hostStart);
     }
     info.hostSessionId = host.sessionId;
+    if (host.timing?.connectionRetries) info.connectionRetries = host.timing.connectionRetries;
     info.hostLog = host.eventsFile;
     info.subagentCount = host.taskCalls?.length ?? 0;
     if ((host.timedOut || host.stopped) && !host.treeStopped) state.deferred = "deveco run";
@@ -465,6 +466,12 @@ async function runCase(selected, setup, signal) {
     }
     writeJson(journal, state);
     if (state.deferred) throw new Error("外层会话或后端子进程尚未确认结束，请核对本条日志后运行 -Recover");
+    if (host.connectionRetriesExhausted && host.skillLoaded && host.treeStopped &&
+        host.incomplete && !host.stopped && !host.timedOut && !signal.aborted) {
+      info.verdict = "BLOCKED";
+      info.reason = "DevEco 模型端点续接失败，已用尽本条连接重试";
+      return info; // finally must restore and verify the baseline before dispatch continues.
+    }
     if (host.timedOut && host.treeStopped && !signal.aborted) {
       info.verdict = "INCOMPLETE";
       info.reason = host.reason || "当前 DevEco 会话超过运行时限";
