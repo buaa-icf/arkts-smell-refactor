@@ -16,7 +16,7 @@ import {
   validatePolicy,
 } from "./ide/common.js";
 import { normalizeIssues, scan, smellCandidateGate } from "./ide/scan.js";
-import { openWorkspace, SubmissionRejected, validateWorkspace } from "./ide/external_workspace.js";
+import { openVerifiedWorkspace, SubmissionRejected, validateWorkspace } from "./ide/external_workspace.js";
 import { assertTaskOpen, cleanupAttempt, finishTask, lockOperation } from "./ide/lifecycle.js";
 import {
   checkCandidate,
@@ -74,7 +74,7 @@ export async function dispatch(
       assertTaskOpen(ctx, params.taskHandle);
       return executeCandidate(ctx, params, run!);
     case "task.openWorkspace":
-      return openWorkspace(ctx, params, run!);
+      return openVerifiedWorkspace(ctx, params, run!);
     case "task.validateWorkspace":
       return validateWorkspace(ctx, params, run!);
     case "task.finish":

@@ -13,8 +13,9 @@ import {
 } from "./utils.js";
 import { runCommand } from "./process.js";
 import { appBundle, captureCrash, crashInventory, deviceProbe } from "./device_diagnostics.js";
+import { batchLink, completedDeviceCases, reconnectStaleLink } from "./hdc_recovery.js";
 import { identifyEmulator } from "./emulator_unsigned.js";
-import { orphanedUiTest, restartLocalEmulator, uiTestConnectionError, type TestEmulator } from "./uitest_recovery.js";
+import { uiOperationOverlap, uiSessionEnded, orphanedUiTest, restartLocalEmulator, uiTestConnectionError, type TestEmulator } from "./uitest_recovery.js";
 import {
   monitorTestJob,
   saveTestResults,
@@ -263,6 +264,7 @@ export async function runTestPlan(
   redactOutput: (text: string) => string = (text) => text,
   instrumentEnv?: NodeJS.ProcessEnv,
   restartEmulator = restartLocalEmulator,
+  connectLink = batchLink,
 ): Promise<number> {
   if (!plan.jobs?.length) {
     writeTestState(path.join(taskDir, "test-results.json"), {
@@ -350,8 +352,16 @@ export async function runTestPlan(
       }
       if (job.kind === "instrument" && jobEnv.ARKTS_UNSIGNED_HDC) {
         const hdc = jobEnv.ARKTS_UNSIGNED_HDC;
-        const target = await identifyEmulator(hdc, workspace, env);
-        if (!target) throw new Error("无签名测试启动前无法确认唯一模拟器");
+        let target = await identifyEmulator(hdc, workspace, env);
+        if (!target && lock && release) {
+          const link = connectLink(hdc, workspace, jobEnv, true);
+          const endpoint = await link?.probe(["list", "targets"], 3);
+          if (link && endpoint && /^127\.0\.0\.1:\d+$/.test(endpoint) && (!jobEnv.ARKTS_TEST_DEVICE || endpoint === jobEnv.ARKTS_TEST_DEVICE) &&
+              !await link.probe(["-t", endpoint, "shell", "param", "get", "const.product.name"], 3) &&
+              await reconnectStaleLink(link, endpoint, performance.now() + 25_000))
+            target = endpoint;
+        }
+        if (!target || (jobEnv.ARKTS_TEST_DEVICE && target !== jobEnv.ARKTS_TEST_DEVICE)) throw new Error("无签名测试启动前无法确认唯一模拟器");
         if (lock) emulator = { hdc, target, cwd: workspace, env };
       }
     } catch (error) {
@@ -362,6 +372,7 @@ export async function runTestPlan(
       save();
       return 3;
     }
+    let interruptedCases: string[] | undefined;
     async function execute(current: Json, directory: string) {
       const started = now();
       for (const name of ["test_result.txt", "coverage.log", "js_coverage.json"])
@@ -461,6 +472,24 @@ export async function runTestPlan(
         current.crash = await captureCrash(probe, target, bundle, prior, directory, redactOutput)
           .catch(() => ({ status: "unavailable" }));
       }
+      if (canRecover && !appDied && run.code === 0 && evidence.status === "FAIL" &&
+          uiOperationOverlap(failures, evidence.summary)) {
+        const cases = parseHypiumCases(path.join(artifacts, "test_result.txt"));
+        if (cases.length === evidence.summary.tests && cases.every(c => c.suite && c.name)) {
+          evidence.classification = "TEST_UITEST_OPERATION_OVERLAP";
+          interruptedCases = cases.map(c => JSON.stringify([c.suite, c.name])).sort();
+        }
+      } else if (interruptedCases && evidence.status === "PASS") {
+        const cases = parseHypiumCases(path.join(artifacts, "test_result.txt"));
+        const replay = cases.map(c => JSON.stringify([c.suite, c.name])).sort();
+        if (cases.some(c => c.result !== "Success") || evidence.summary.passed !== interruptedCases.length ||
+            JSON.stringify(replay) !== JSON.stringify(interruptedCases)) {
+          evidence = { ...evidence, status: "BLOCKED", classification: "TEST_UITEST_REPLAY_MISMATCH",
+            reason: "恢复后的设备测试没有覆盖全部原始用例" };
+        }
+      }
+      if (canRecover && emulator && !interruptedCases && failures.some(f => /execute timeout \d+ms/i.test(f.details)))
+        current.uiSessionEnded = await uiSessionEnded(emulator);
       if (connectionError) evidence = {
         ...evidence, status: "BLOCKED", classification: "TEST_UITEST_CONNECTION_BUSY",
         reason: "模拟器 UiTest 无法建立 AAMS 连接",
@@ -480,21 +509,38 @@ export async function runTestPlan(
         endedAt: new Date().toISOString(),
       });
       writeTestState(current.progressFile, current);
-      return connectionError || appDied;
+      return connectionError || appDied || evidence.classification === "TEST_UITEST_OPERATION_OVERLAP";
     }
 
     try {
-      if (await execute(current, evidenceDir) && emulator) {
-        const orphans = await orphanedUiTest(emulator);
-        if (orphans) {
+      const uiRecovery = await execute(current, evidenceDir);
+      if (emulator && current.classification === "TEST_PHASE_TIMEOUT" && current.phase === "collecting-results" &&
+          !current.failedCases?.length && !current.summary?.failures && !current.summary?.errors && current.artifacts?.["coverage.log"]) {
+        const link = connectLink(emulator.hdc, workspace, jobEnv, true);
+        const covered = completedDeviceCases(readText(current.artifacts["coverage.log"]));
+        if (covered && link && !await link.probe(["-t", emulator.target, "shell", "param", "get", "const.product.name"], 3) &&
+            await reconnectStaleLink(link, emulator.target, performance.now() + 25_000)) {
+          interruptedCases = covered;
+          const retry = evidenceDir + "-reconnected";
+          current = { ...jobReceipt(retry), deviceWaitMs: current.deviceWaitMs,
+            deviceRecovery: { status: "HDC_RECONNECTED", firstAttempt: current.progressFile } };
+          results.jobs[i] = current;
+          await execute(current, retry);
+        }
+      } else if (uiRecovery && emulator) {
+        const overlap = current.classification === "TEST_UITEST_OPERATION_OVERLAP";
+        const clean = overlap && await uiSessionEnded(emulator);
+        const orphans = clean ? undefined : await orphanedUiTest(emulator);
+        if (clean || orphans) {
           const recovery: Json = {
-            status: "RECOVERING", orphanPids: orphans, firstAttempt: current.progressFile,
-            reason: "测试进程已退出，UiTest 守护进程仍占用模拟器",
+            status: "RECOVERING", orphanPids: orphans ?? [], firstAttempt: current.progressFile,
+            reason: clean ? "超时后的 UI 操作与后续用例冲突，旧会话已退出" : "测试进程已退出，UiTest 守护进程仍占用模拟器",
           };
           current.deviceRecovery = recovery;
           save();
-          console.log(`TEST_DEVICE_RECOVERY module=${selector} orphanPids=${orphans.join(",")} status=RESTARTING`);
-          try {
+          if (clean) recovery.status = "SESSION_ENDED";
+          else try {
+            console.log(`TEST_DEVICE_RECOVERY module=${selector} orphanPids=${orphans!.join(",")} status=RESTARTING`);
             await restartEmulator(emulator);
             recovery.status = "RESTARTED";
           } catch (err) {
@@ -504,7 +550,7 @@ export async function runTestPlan(
               status: "BLOCKED", classification: "TEST_UITEST_RECOVERY_FAILED", reason: recovery.error,
             });
           }
-          if (recovery.status === "RESTARTED") {
+          if (recovery.status === "RESTARTED" || recovery.status === "SESSION_ENDED") {
             const retryDirectory = evidenceDir + "-retry";
             current = { ...jobReceipt(retryDirectory), deviceWaitMs: current.deviceWaitMs, deviceRecovery: recovery };
             results.jobs[i] = current;

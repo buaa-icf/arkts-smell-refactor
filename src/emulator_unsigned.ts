@@ -3,6 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
+import { batchLink, reconnectStaleLink, type LinkRecovery } from "./hdc_recovery.js";
 import { runCommand } from "./process.js";
 
 const coverageSourceSha256 = "a947c57166a2a2e78758704368cb5918263a5bf0cbbb32a88b78c5fc7f1a8d44";
@@ -25,10 +26,11 @@ export async function identifyEmulator(hdc: string, cwd: string, env?: NodeJS.Pr
 
 export async function confirmedEmulator(hdc: string, cwd: string, env?: NodeJS.ProcessEnv): Promise<boolean> {
   if ((env ?? process.env).ARKTS_BATCH_RECOVERY_TOKEN) {
+    const link = batchLink(hdc, cwd, env ?? process.env);
     return waitForBatchEmulator(async (args, timeoutSeconds) => {
       const probe = await runCommand([hdc, ...args], { cwd, env, timeoutSeconds });
-      return probe.code === 0 ? probe.output.trim() : undefined;
-    });
+      return probe.code === 0 && !probe.timedOut ? probe.output.trim() : undefined;
+    }, delay, () => performance.now(), link);
   }
   return !!await identifyEmulator(hdc, cwd, env);
 }
@@ -38,9 +40,11 @@ export async function waitForBatchEmulator(
   probe: (args: string[], timeoutSeconds: number) => Promise<string | undefined>,
   pause: (ms: number) => Promise<void> = delay,
   now: () => number = () => performance.now(),
+  link?: LinkRecovery,
 ): Promise<boolean> {
   const deadline = now() + 45_000;
   let pinned: string | undefined;
+  let attempted = false;
   const read = (args: string[]) => {
     const remaining = deadline - now();
     return remaining > 0 ? probe(args, Math.min(5, remaining / 1000)) : undefined;
@@ -53,6 +57,10 @@ export async function waitForBatchEmulator(
       const param = (name: string) => read(["-t", target, "shell", "param", "get", name]);
       const product = await param("const.product.name");
       if (product && product !== "emulator") return false;
+      if (!product && !attempted && link && !fs.existsSync(link.lock)) {
+        attempted = true;
+        if (await reconnectStaleLink(link, target, deadline)) return true;
+      }
       if (product === "emulator" && await param("bootevent.boot.completed") === "true") {
         const confirmed = await read(["list", "targets"]);
         if (confirmed === target && now() <= deadline) return true;

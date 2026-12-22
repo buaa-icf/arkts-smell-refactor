@@ -248,7 +248,8 @@ function fixture(t: TestContext, options: Record<string, unknown> = {}) {
   fs.writeFileSync(config, JSON.stringify({ events, ...options }));
   return {
     args: ["--dataset", dataset, "--config", config, "--skill-dir", skill, "--output", output, "--jobs", "2"],
-    host: { stateRoot: path.join(dir, "state"), endpoint: { port: 0, host: "127.0.0.1", exclusive: true } },
+    host: { stateRoot: path.join(dir, "state"), endpoint: { port: 0, host: "127.0.0.1", exclusive: true },
+      batchDevice: () => ({ ready: async () => true, monitor() {}, close() {} }) },
     events() { return fs.readFileSync(events, "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line)); },
     result(file: string) { return readJson(path.join(output, fs.readdirSync(output)[0], file)); },
   };
@@ -348,6 +349,24 @@ test("skip-preflight starts Skill cases directly and labels the batch as skipped
   assert.match(formatBatchProgress(undefined, summary, summary.results, 0), /已跳过批量预检/);
   assert.ok(summary.results.every((r: { verdict: string; rollbackVerified: boolean }) =>
     r.verdict === "INCOMPLETE" && r.rollbackVerified));
+});
+
+test("device admission remains active with skipped preflight and refuses to start the next session", async t => {
+  const { runBatch } = await import(moduleUrl);
+  for (const healthyChecks of [0, 2]) {
+    const f = fixture(t);
+    let checks = 0, closed = 0, started = 0;
+    const status = await runBatch([...f.args, "--skip-preflight"], { ...f.host,
+      batchDevice: () => ({ ready: async () => ++checks <= healthyChecks, reason: "OFFLINE",
+        monitor() {}, close() { closed++; } }),
+      async runDevecoCase() { started++; return { code: 0, taskCalls: [] }; },
+    });
+    assert.equal(status, 3);
+    assert.equal(closed, 1);
+    assert.equal(f.result("summary.json").stopReason, "OFFLINE");
+    assert.equal(f.result("summary.json").completedRange, false);
+    assert.equal(started, healthyChecks ? 1 : 0);
+  }
 });
 
 test("the batch emits only refactor timing even when a host fails after readiness", async t => {

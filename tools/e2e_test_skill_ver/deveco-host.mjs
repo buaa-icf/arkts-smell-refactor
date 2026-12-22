@@ -158,6 +158,7 @@ function buildPrompt(o, workflow) {
     "脚本：" + JSON.stringify(workflow),
     "为每轮子任务原样传递回执中的目录，不拼写或猜测其他路径。如果访问被拒绝，先核对回执并纠正路径，无法在本条范围内继续时报告阻塞。",
     "先运行脚本 start。若返回 READY，直接派发可编辑的原生 general task。子任务 prompt 必须逐字包含返回的 promptFile 和 editDirectory 完整路径。引导子任务读取该提示，仅编辑副本并尽快提交完整修改。",
+    "子任务不得自行运行构建、验收或结束任何进程。回执有 draftFile 时同时传递它，先核对本轮草稿，再针对差异编辑；无需从头重写。",
     "回执有 budget 时，派发子任务时原样传递 budgetNote。每轮只处理明确问题，优先完成可验证的编辑，避免重复推演。预算为提示，仍须运行完整验收，禁止改变时限或跳过返修。",
     `子任务结束后运行脚本 submit <workspaceId>。调用 Bash 工具时显式设置 timeout:${validationToolTimeoutMs}（毫秒），让完整门禁和独立评审返回结果。仅在返回 repairEligible:true 时再派发原生 general task，传入同一个 editDirectory 和本轮的 repairPromptFile，再运行 submit。`,
     "我已授权验证通过后临时应用本会话的最终候选。submit 在达到终态时会自动收尾，PASS 后直接完成应用及原工程内容核验；收到 closed:true 后报告结果即可。批测脚本会统一回滚。",

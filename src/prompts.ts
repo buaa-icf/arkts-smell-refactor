@@ -6,6 +6,7 @@ import { projectLinterGuidance } from "./linter_profile.js";
 import { analyzeLongMethod, LONG_METHOD_SCOPE } from "./analysis/long_method.js";
 import { longMethodStructureHints } from "./analysis/long_method_structure.js";
 import { crossHostCloneHints } from "./analysis/clone_cross_host.js";
+import { delegationPlan } from "./analysis/feature_envy.js";
 import { cloneChecklist } from "./analysis/repair_evidence.js";
 import { cloneComparisonHints } from "./analysis/clone_comparison.js";
 import { cloneReactiveHints } from "./analysis/clone_reactivity.js";
@@ -108,7 +109,7 @@ export function explorationScope(
     "路径相对当前隔离工程根目录；不得到原仓库、历史 runs 或快照中搜索或复制实现。尽量批量读取，不重复定位已确认的片段，不扫描无关相似实现；信息足够后立即编辑。画像未解析、行号失效或缺少类型/导出/共享实现证据时，允许在当前隔离工作区定向查找并读取直接相关生产文件；编辑后可复读修改文件核对结果，不因读取次数而跳过必要证据。"
   );
 }
-function analysisSection(task: RefactorTask, risk: Json, includeSource = false): string {
+function analysisSection(task: RefactorTask, risk: Json, includeSource = false, editing = includeSource): string {
   const sections: string[] = [];
   const section = (title: string, lines: string[]) =>
     sections.push(`\n## ${title}\n\n${lines.join("\n")}\n`);
@@ -146,7 +147,14 @@ function analysisSection(task: RefactorTask, risk: Json, includeSource = false):
     const execution = envy.executionContext ?? {},
       boundary = execution.modificationBoundary ?? {},
       extraction = envy.extractionRegion;
+    const transfers = (envy.fieldTransfers ?? []).filter((t: Json) =>
+      t.fields.length >= 3 && t.fields.every((field: string) => !field.includes("→")));
     section("Feature Envy 静态画像", [
+      ...(editing ? delegationPlan(envy).map(note => "- " + note) : []),
+      ...(transfers.length ? [
+        "- 对应字段存在集中读写。若目标是本模块可改的真实类实例，优先让其私有实例方法通过 this 写入自有字段，由类的静态工厂保留原构造和组装顺序，嵌套集合元素单独映射。将所有赋值搬到一个外部静态 Mapper 仍会依恋原对象。",
+        "- 接口或纯数据对象不要新增实例调用。按字段职责划分原地更新，保留窄化、可选性和每次读写顺序。核对同名类型的导入来源，禁止 Object.assign、动态键、类型断言绕过类型检查。",
+      ] : []),
       `- 被依恋目标：${envy.reportedTarget ?? "未解析"}；实际 receiver：${envy.receiver ?? "未解析"}；类型：${envy.targetType ?? "unknown"}`,
       `- 归属类型：${envy.ownershipKind}；依恋形态：${envy.classification}；读取：${envy.readCount ?? 0}；写入：${envy.writeCount ?? 0}`,
       "- 访问成员：" +
@@ -195,6 +203,9 @@ function analysisSection(task: RefactorTask, risk: Json, includeSource = false):
       policy = clone.refactoringPolicy ?? {},
       seen = new Set<string>(), seenLiterals = new Set<string>();
     const lines = [
+      ...(instances.some((instance: Json) => instance.sensitiveLiteralEvidence?.length) ? [
+        "- 高风险字面量：不同宿主中外观相似的文案可能含不同码位。将各自的原表达式留在各调用处传参，从源文件直接截取，不共用一份默认文案。提交前按下方 JSON 转义逐字符核对，尤其末尾私用区字符。不要修复看似乱码的内容。",
+      ] : []),
       `- 克隆组：${clone.groupId}；检测器类型：${clone.detectorCloneKind ?? "未解析"} ${clone.detectorContext ?? ""}`,
       "- 实例：" +
         (instances
@@ -490,7 +501,7 @@ export function buildRepairPrompt(
     (failure.issues ?? [])
       .map(
         (i: Json) =>
-          `- ${i.category ?? failure.classification ?? "failure"}（${projectRelativePath(task, i.filePath ?? "")}${i.line != null ? ":" + i.line : ""}${i.column != null ? ":" + i.column : ""}）: ${normalizeTaskPaths(task, i.reason ?? i.evidence ?? "见失败日志")}${i.requiredFix ? "；修复要求：" + normalizeTaskPaths(task, i.requiredFix) : ""}`,
+          `- ${i.category ?? failure.classification ?? "failure"}（${projectRelativePath(task, i.filePath ?? "")}${i.line != null ? ":" + i.line : ""}${i.column != null ? ":" + i.column : ""}）: ${normalizeTaskPaths(task, i.reason ?? i.message ?? i.evidence ?? "见失败日志")}${i.requiredFix ? "；修复要求：" + normalizeTaskPaths(task, i.requiredFix) : ""}`,
       )
       .join("\n") ||
     "- " + normalizeTaskPaths(task, failure.summary ?? "见失败报告");
@@ -540,7 +551,7 @@ ${AGENT_LOCAL_SCOPE_CONSTRAINT}
 - 先完成本轮全部编辑，再执行验证；禁止在编辑完成前调用 build_project、arkts_check 或其他验证工具。
 ${EXTRACTION_QUALITY_CONSTRAINTS}
 ${projectLinterGuidance(targetPath(task), task.project_root, mode)}
-${analysisSection(task, risk)}
+${analysisSection(task, risk, false, true)}
 完成后说明修复的失败证据、修改文件和实际验证。
 `;
 }

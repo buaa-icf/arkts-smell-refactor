@@ -105,6 +105,19 @@ export function longMethodStructure(task: RefactorTask, source: string, includeD
         !end ||
         (lineAt(source, m.start) <= end && lineAt(source, m.end) >= start)),
   );
+  // Some point diagnostics are anchored on the closing brace immediately
+  // preceding a member. Never guess across comments, hosts or overloads.
+  if (!located.length && start && start === end && !anonymous) {
+    const sameName = members.filter(m => m.name === name);
+    if (sameName.length === 1) {
+      const next = sameName[0], host = ownerOf(next.start);
+      const previous = members.find(m => ownerOf(m.start) === host && lineAt(source, m.end) === start);
+      if (host && previous && next.start > previous.end && lineAt(source, next.start) <= start + 3 &&
+          /^\s*$/.test(source.slice(previous.end + 1, next.start)) &&
+          source.slice(source.lastIndexOf("\n", previous.end) + 1, previous.end + 1).trim() === "}")
+        located.push(next);
+    }
+  }
   if (located.length !== 1) {
     const rangeMembers = members.filter(
       (m) =>
@@ -266,7 +279,7 @@ export function longMethodStructure(task: RefactorTask, source: string, includeD
     .sort((a, b) => b.count - a.count || a.start - b.start)) {
     if (selected.every((n) => node.end < n.start || node.start > n.end))
       selected.push(node);
-    if (selected.length === 6) break;
+    if (selected.length === (includeDraft ? 16 : 6)) break;
   }
   const refs = new Map<
     string,
@@ -340,7 +353,7 @@ export function longMethodStructure(task: RefactorTask, source: string, includeD
     parameters: params.slice(0, 8).map((p) => short(p, 200)),
     parametersTruncated: params.length > 8,
     controlFlow: controls(text),
-    candidates: selected
+    candidates: selected.slice(0, 6)
       .sort((a, b) => a.start - b.start)
       .map((n) => ({
         node: n.name,
@@ -470,11 +483,17 @@ function draftBuilders(source: string, code: string, method: Member, nodes: Node
         !new RegExp(`\\b${escapeRe(declaration[1])}\\b`).test(slice);
     });
   }).sort((a, b) => b.count - a.count || a.start - b.start);
+  // Some diagnostics count standalone closing braces as lines too. Only
+  // credit them when the diagnostic actually exceeds the local estimate.
+  const fullLines = (text: string) => mask(text, false).split(/\r?\n/).filter(l => l.trim()).length;
+  let physical = fullLines(source.slice(method.start, method.end + 1));
   let remaining = Math.max(estimatedLines, Number(counts[1]));
   const picked = [];
   for (const node of choices) {
     picked.push(node);
-    remaining -= node.count - 1;
+    physical -= fullLines(source.slice(node.start, node.end + 1)) - 1;
+    estimatedLines -= node.count - 1;
+    remaining = Math.max(estimatedLines, Math.min(physical, remaining - node.count + 1));
     if (remaining <= goal) break;
   }
   if (!picked.length || remaining > goal) return;

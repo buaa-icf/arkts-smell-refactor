@@ -53,6 +53,24 @@ function setup(t: TestContext, platformVerification = false) {
 const code = (expected: string) => (error: unknown) => error instanceof BridgeError && error.code === expected;
 const pass = async () => ({ verdict: "PASS", steps: [{ name: "review-agent", status: "PASS", duration_seconds: 0 }] });
 
+test("platform always inspects the submitted overlay before running gates without an extra attempt", async t => {
+  const f = setup(t, true);
+  writeText(f.editFile, source.replace("return 1", "Object.assign(this, other); return 1"));
+  let checked = false;
+  await f.validate(async (ctx, taskDir) => {
+    const report = readJson(path.join(taskDir, "../source-check.json"));
+    assert.equal(report.attempt, 0);
+    assert.deepEqual(report.files, [name]);
+    assert.match(report.warnings.join(" "), /Object\.assign/);
+    assert.equal(report.digests[name], hash(f.editFile));
+    checked = true;
+    return pass();
+  });
+  assert.ok(checked);
+  assert.equal(readJson(path.join(f.openRun, "workspace.json")).validations, 1);
+  assert.equal(readText(f.target), source);
+});
+
 test("an empty repair fails without deferring batch cleanup or consuming a validation", async t => {
   const f = setup(t);
   f.edit();

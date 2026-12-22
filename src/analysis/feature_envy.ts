@@ -46,6 +46,128 @@ function fieldReceiverType(receiver: string, source: string, task: RefactorTask,
   return type + "（" + path.basename(file) + (imported ? " 导入自 " + imported : " 中声明") + "）";
 }
 
+/**
+ * Extract a contiguous family of fields (e.g. billingCity, billingZip)
+ * from a guarded in-place update. Do not snapshot either receiver: even
+ * adjacent assignments may trigger synchronous listeners. The helper is
+ * private, called synchronously under the original guard. The non-null
+ * assertion carries the caller's narrowing without adding a runtime read.
+ */
+export function guardedTransferDraft(task: RefactorTask, source: string): string | undefined {
+  if (task.smell_type !== "feature-envy" || source.length > 500_000) return;
+  const region = symbolRegion(source, task.target.symbol, { line: task.target.range.start_line });
+  if (!region.located || source.slice(region.end + 1).split("\n", 1)[0].trim()) return;
+  const lines = region.text.split(/\r?\n/);
+  const header = /^([ \t]+)(?:(?:public|private|protected)\s+)?\w+\(\)\s*(?::\s*void\s*)?\{$/.exec(lines[0]);
+  const guard = /^([ \t]+)if\s*\((this(?:\.\w+)+)\)\s*\{$/.exec(lines[1] ?? "");
+  if (!header || !guard || lines.at(-1) !== header[1] + "}" || lines.at(-2) !== guard[1] + "}") return;
+  const receiver = guard[2], fields: string[] = [];
+  let destination = "", indent = "";
+  for (const line of lines.slice(2, -2)) {
+    const copy = /^([ \t]+)(this(?:\.\w+)+)\.(\w+)\s*=\s*(this(?:\.\w+)+)\.\3;?$/.exec(line);
+    if (!copy || copy[4] !== receiver || (destination && destination !== copy[2]) ||
+        copy[2] === receiver || fields.includes(copy[3])) return;
+    destination = copy[2];
+    indent = copy[1];
+    fields.push(copy[3]);
+  }
+  if (fields.length < 4 || fields.length > 32 || !indent.startsWith(guard[1])) return;
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  const stem = (name: string) => /^[a-z]+(?=[A-Z_])/.exec(name)?.[0];
+  const helpers: string[] = [], body = lines.slice(0, 2);
+  for (let i = 0; i < fields.length;) {
+    const prefix = stem(fields[i]);
+    let end = i + 1;
+    while (prefix && end < fields.length && stem(fields[end]) === prefix) end++;
+    if (!prefix || end === i + 1 || end - i === fields.length) {
+      body.push(lines[i++ + 2]);
+      continue;
+    }
+    const helper = "_copy" + prefix[0].toUpperCase() + prefix.slice(1) + "Fields";
+    if (source.includes(helper) || helpers.some(h => h.includes(helper))) return;
+    body.push(indent + "this." + helper + "();");
+    helpers.push(header[1] + "private " + helper + "(): void {",
+      ...lines.slice(i + 2, end + 2).map(line =>
+        guard[1] + line.trimStart().replace(/(=\s*this(?:\.\w+)+)(\.\w+;?)$/, "$1!$2")),
+      header[1] + "}", "");
+    i = end;
+  }
+  if (!helpers.length) return;
+  return source.slice(0, region.start) + [...body, ...lines.slice(-2), "", ...helpers.slice(0, -1)].join(eol) +
+    source.slice(region.end + 1);
+}
+
+/** Check the whole file, not only the original method. Splitting a
+ * dependency across private helpers must not count as moving responsibility.
+ * The detector and independent review remain mandatory after this filter. */
+export function reducesForeignReads(source: string, draft: string, receiver: unknown): boolean {
+  if (typeof receiver !== "string" || !/^(?:this\.)?[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(receiver) ||
+      receiver === "this") return false;
+  const chain = receiver.split(".").map(escapeRe).join("\\s*[!?]?\\s*\\.\\s*");
+  const reference = new RegExp("(?<![\\w$])" + chain + "\\s*[!?]?\\s*\\.\\s*[A-Za-z_$]", "g");
+  const count = (text: string) => [...mask(text).matchAll(reference)].length;
+  return count(draft) < count(source);
+}
+
+// An @Extend modifier chain is framework code, even when it mentions
+// ordinary enum constants. Preserve the original extension and call order.
+export function extensionDraft(task: RefactorTask, source: string): string | undefined {
+  if (task.smell_type !== "feature-envy" || source.length > 500_000) return;
+  const region = symbolRegion(source, task.target.symbol, { line: task.target.range.start_line });
+  if (!region.located) return;
+  const annotation = /(?:^|\n)([ \t]*)@Extend\(([\w$]+)\)[ \t]*\r?\n$/.exec(source.slice(0, region.start));
+  const lines = region.text.split(/\r?\n/);
+  const header = /^([ \t]*)(?:export\s+)?function\s+([\w$]+)\(\)\s*\{$/.exec(lines[0]);
+  if (!annotation || !header || lines.at(-1)?.trim() !== "}" || source.slice(region.end + 1).split("\n")[0].trim()) return;
+  const body = lines.slice(1, -1);
+  const names: string[] = [];
+  for (const [i,line] of body.entries()) {
+    const code = mask(line);
+    const m = /^\s*\.([\w$]+)\s*\(/.exec(code);
+    if (!m || mask(line, false) !== line || matching(code, m[0].length - 1, "(", ")") !==
+      code.trimEnd().replace(/;$/, "").length - 1 || (i < body.length - 1 && line.trimEnd().endsWith(";"))) return;
+    names.push(m[1]);
+  }
+  const layout = /^(?:layoutWeight|margin|padding|width|height|alignSelf|constraintSize|position|offset|borderRadius|flexBasis|flexGrow|flexShrink)$/;
+  const split = names.findIndex(n => layout.test(n));
+  if (split < 2 || names.length - split < 2 || names.slice(split).some(n => !layout.test(n))) return;
+  const helper = header[2] + "Layout";
+  if (source.includes(helper)) return;
+  const call = body[split].match(/^\s*/)![0] + "." + helper + "();";
+  const replacement = [
+    lines[0], ...body.slice(0, split), call, lines.at(-1)!, "",
+    annotation[1] + "@Extend(" + annotation[2] + ")",
+    header[1] + "function " + helper + "() {", ...body.slice(split), lines.at(-1)!,
+  ].join(source.includes("\r\n") ? "\r\n" : "\n");
+  return source.slice(0, region.start) + replacement + source.slice(region.end + 1);
+}
+
+export function delegationPlan(analysis: Json): string[] {
+  if (analysis.extensionTarget)
+    return ["这是 @Extend(" + analysis.extensionTarget + ") 的框架属性链。保留原扩展和参数，在样式与布局等实际职责边界提取同类型扩展，原地串联。保持修饰符顺序，不改节点创建或引入运行时 attributeModifier。"];
+  const notes: string[] = [];
+  for (const t of (analysis.fieldTransfers ?? []) as Json[]) {
+    if (!t.from || !t.to || t.fields?.length < 2 || t.fields.some((f: string) => f.includes("→"))) continue;
+    notes.push("字段流 " + t.from + " → " + t.to + "（" + t.fields.join(", ") + "）。" +
+      "源端 " + t.sourceType + "，目标端 " + t.destinationType + "。");
+    if (t.from.startsWith("this.") && t.to.startsWith("this.")) {
+      notes.push("源数据归属 " + t.from.split(".").slice(0,-1).join(".") +
+        "。在允许的归属类中封装源端读取，按业务职责提供具名操作；原入口保留守卫与逐项写入目标实例的时序。两个同名类型不保证同源，严禁互传未核对的完整对象。可通过具名标量回调或已有接口交接值，不替换目标引用，不使用序列化克隆。");
+    } else {
+      notes.push("若为新建的类对象，让目标类工厂负责其构造，实例方法负责自有字段，调用方保留分支、循环和外部副作用。接口数据必须沿用真实类型。");
+    }
+  }
+  for (const path of analysis.accessPaths ?? []) {
+    if (path.fields.length > 1)
+      notes.push("反复沿 " + path.owner + " 读取 " + path.fields.join(", ") +
+        "。把判断和格式化交给对应领域策略，页面保留按序赋值；按真实业务分组，不要让同一个新函数逐字段遍历整条对象链。注意可空传播及重复读取的时机。");
+    else if (path.count > 2)
+      notes.push(path.owner + "." + path.fields[0] + " 在原方法出现 " + path.count +
+        " 次。把重复分支判断、列表处理或默认值规则放在归属对象上，向使用方提供业务操作。仅在证明读取稳定时复用局部值。");
+  }
+  return notes.slice(0, 6);
+}
+
 export function recurringEnvyAdvice(before: Json, after: Json): string {
   if (before.stage !== "smell" || after.stage !== "smell") return "";
   const findings = (r: Json) => (r.issues ?? []).flatMap((issue: Json) => {
@@ -54,8 +176,13 @@ export function recurringEnvyAdvice(before: Json, after: Json): string {
   });
   const previous = findings(before);
   for (const current of findings(after)) {
-    const prior = previous.find((f: Json) => f.target === current.target && f.metrics === current.metrics);
-    if (prior) return `\n前后两轮 HomeCheck 均命中 ${current.target}（${current.metrics}），上一轮方法 ${prior.method}，本轮方法 ${current.method}。已有委托或 Mapper 未能减少跨对象字段访问；重新核对字段归属、原地写入和参数类型，避免把相同读写再次搬入新 helper。\n`;
+    const nominal = (name: string) => name.split("|").map(n => n.split(":").at(-1)!.trim())
+      .filter(n => !/^(undefined|null)$/.test(n)).sort().join("|");
+    const prior = previous.find((f: Json) => nominal(f.target) && nominal(f.target) === nominal(current.target));
+    if (prior && prior.metrics !== current.metrics)
+      return "\n同一类型线索 " + current.target + " 仍然命中 " + prior.method + " → " + current.method +
+        "（" + prior.metrics + " → " + current.metrics + "）。核对声明来源，检查依赖是否从源对象迁移到了同名参数，不能只拆小方法。保留已有效的部分，将剩余行为交给实际拥有这些数据的对象。\n";
+    if (prior) return `\n前后两轮 HomeCheck 均命中 ${current.target}（${current.metrics}），上一轮方法 ${prior.method}，本轮方法 ${current.method}。已有委托或 Mapper 未能减少跨对象字段访问；重新核对字段归属、原地写入和参数类型，避免把相同读写再次搬入新 helper。核查隐含的构造、默认值和链式访问。由归属类型负责初始化自有状态，调用端只保留原来的控制流和调用顺序。\n`;
   }
   return "";
 }
@@ -81,6 +208,19 @@ export function analyzeFeatureEnvy(
     }))
     .filter((o) => o.start <= region.start && o.end >= region.end)
     .at(-1);
+  const extensionTarget = region.located &&
+    /(?:^|\n)\s*@Extend\(([\w$]+)\)\s*$/.exec(mask(source.slice(0, region.start)))?.[1];
+  const chains = new Map<string, { fields: Set<string>; count: number }>();
+  for (const m of text.matchAll(/\bthis(?:[?!]?\.[A-Za-z_$][\w$]*){2,}/g)) {
+    const names = m[0].replace(/[?!]/g, "").split(".");
+    const field = names.pop()!, key = names.join(".");
+    const row = chains.get(key) ?? { fields: new Set<string>(), count: 0 };
+    row.fields.add(field);
+    row.count++;
+    chains.set(key, row);
+  }
+  const accessPaths = [...chains].filter(([,v]) => v.count >= 3).sort((a,b) => b[1].count - a[1].count)
+    .slice(0, 4).map(([owner,v]) => ({ owner, count: v.count, fields: [...v.fields].slice(0, 16) }));
   const typeScope = owner ? code.slice(owner.start, owner.end + 1) : text;
   const types: Record<string, string> = Object.create(null);
   // A target-local binding takes precedence over names in unrelated methods.
@@ -200,7 +340,7 @@ export function analyzeFeatureEnvy(
   ].some((name) => typeNames.has(name));
   // Identifier substrings such as RenderHelper, ImageInfo or GuideRouter are
   // not proof of SDK ownership. Local declarations/imports take precedence.
-  const ownership = projectType
+  const ownership = extensionTarget ? "sdk-object" : projectType
     ? "business-data"
     : ["appstorage", "localstorage", "persiststorage", "storagev2"].some((t) =>
           [...typeNames].some((name) => name.toLowerCase() === t),
@@ -292,7 +432,7 @@ export function analyzeFeatureEnvy(
     receiver,
     targetType: type,
     ownershipKind: ownership,
-    ownershipEvidence: projectType
+    ownershipEvidence: extensionTarget ? "arkui-extension" : projectType
       ? "project-declaration-or-import"
       : sdkImport
         ? `sdk-import:${sdkImport}`
@@ -318,6 +458,8 @@ export function analyzeFeatureEnvy(
     })),
     moveFeasibility: feasibility,
     moveReasons: reasons,
+    ...(extensionTarget ? { extensionTarget } : {}),
+    accessPaths,
     recommendedPattern: recommendation[0],
     recommendedDestination: recommendation[1],
     recommendationReason: recommendation[2],

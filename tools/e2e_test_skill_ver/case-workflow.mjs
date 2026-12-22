@@ -85,7 +85,9 @@ function withBudget(dir, spec, outcome) {
   if (!budget) return outcome;
   const seconds = ms => Math.floor(ms / 1000);
   const budgetNote = "计分剩余约 " + seconds(budget.remainingMs) + " 秒，预留完整验收约 " +
-    seconds(budget.reserveMs) + " 秒。本轮建议在 " + seconds(budget.editMs) + " 秒内完成修改。" +
+    seconds(budget.reserveMs) + " 秒。" +
+    (seconds(budget.editMs) > 0 ? "本轮建议在 " + seconds(budget.editMs) + " 秒内完成修改。" :
+      "已无额外规划时间，继续完成必要修改和完整验收。") +
     (budget.urgent ? "时间紧，立即围绕已知阻断项做最小完整修复，不重复规划。" :
       "先定位关键差异，选择一个能保留行为的方案并直接编辑，避免反复比较替代方案。") +
     "完成后简短交回，仍须正式验收。";

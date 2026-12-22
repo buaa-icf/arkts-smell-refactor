@@ -551,7 +551,7 @@ export async function runBatch(argv, testHost = {}) {
   const endpoint = testHost.endpoint ?? { host: "127.0.0.1", port: 49731, exclusive: true };
   const unlock = await lockDevice(endpoint);
   const controller = new AbortController();
-  let stopping = false;
+  let stopping = false, device;
   const stop = () => { stopping = true; controller.abort(); console.warn("正在停止外层会话，核对事务并回滚后结束批测。"); };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
@@ -635,6 +635,38 @@ export async function runBatch(argv, testHost = {}) {
         console.warn("无法打开 trace 窗口：" + error.message);
       }
     }
+    // This is resource admission, independent of expensive baseline preflight.
+    // Mixes of local and instrument tests can only be finalized after edits.
+    const dependent = new Set();
+    if (unsigned) {
+      const runtime = fs.existsSync(new URL("../runtime/dist/batch_device.js", import.meta.url))
+        ? "../runtime/dist/" : "../dist/";
+      const { needsDevice, batchDevice } = await import(new URL(runtime + "batch_device.js", import.meta.url));
+      const inventory = new Map();
+      for (const sample of selected) {
+        const { project, item } = sample;
+        if (!inventory.has(project)) inventory.set(project, needsDevice(project, "local-test"));
+        if (item.testKind !== "local-test" || inventory.get(project)) dependent.add(sample);
+      }
+      if (dependent.size) {
+        const tools = config ? readJson(config) : existsFile(settings) ? readJson(settings) : {};
+        try {
+          device = (testHost.batchDevice ?? batchDevice)(output, controller.signal, tools.hvigor, tools.studio);
+          summary.device = { dependent: [...dependent].map(s => s.item.ordinal), log: "device.jsonl" };
+          if (!await device.ready()) {
+            summary.stopReason = device.reason || "操作中断";
+            save();
+            return 3;
+          }
+          device.monitor();
+          save();
+        } catch (error) {
+          summary.stopReason = "设备检查失败 " + error.message;
+          save();
+          return 3;
+        }
+      }
+    }
     if (skipPreflight) {
       console.log("批量自检：已跳过。每条样例仍核对固定源码片段并执行候选验收。");
     } else {
@@ -649,6 +681,12 @@ export async function runBatch(argv, testHost = {}) {
     fs.mkdirSync(activeCases, { recursive: true });
     const runDevecoCase = testHost.runDevecoCase ?? (await import(new URL("deveco-host.mjs", moduleRoot))).runDevecoCase;
     await runProjectQueue(selected, jobs, () => stopping || !!summary.stopReason, async sample => {
+      if (dependent.has(sample) && !await device.ready()) {
+        summary.stopReason ??= device.reason || "操作中断";
+        save();
+        return;
+      }
+      if (stopping || summary.stopReason) return;
       const journal = path.join(activeCases, String(sample.item.ordinal) + ".json");
       const result = await runCase(sample, { launcher: entry, output, config, journal, command, model, timeoutMs,
         runDevecoCase, environment, checkSource, nativeUI: summary.nativeUI,
@@ -667,6 +705,7 @@ export async function runBatch(argv, testHost = {}) {
     if (stopping && !summary.stopReason) { summary.stopReason = "操作中断"; save(); }
     return !stopping && results.length === selected.length && results.every(r => r.verdict === "PASS") ? 0 : 3;
   } finally {
+    await device?.close();
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
     await unlock();

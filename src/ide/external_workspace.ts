@@ -5,12 +5,16 @@ import { taskFromJson } from "../models.js";
 import { batchRecoveryOwner } from "../batch_owner.js";
 import { acquireOwnedLock } from "../owned_lock.js";
 import { copyFile, hash, isTest, readJson, readText, writeJson, writeText } from "../utils.js";
-import { freshCopy, isDevEcoToolOutput, syncProductionChanges } from "../workspace.js";
+import { issueTouchesChangedSymbol, reportedSymbol, symbolMatches } from "../smell.js";
+import { changedCurrentLines, freshCopy, isDevEcoToolOutput, syncProductionChanges } from "../workspace.js";
 import { normalizeAgentPromptPaths } from "../gate.js";
 import { buildFailureReport } from "../runner.js";
-import { buildRepairPrompt } from "../prompts.js";
-import { recurringEnvyAdvice } from "../analysis/feature_envy.js";
+import { repairFacts, repairHistory } from "../analysis/repair_evidence.js";
+import { adviceCommand, inspectSubmission, prepareAdvice } from "./edit_advice.js";
+import { buildRepairPrompt, projectRelativePath } from "../prompts.js";
+import { extensionDraft, guardedTransferDraft, recurringEnvyAdvice, reducesForeignReads } from "../analysis/feature_envy.js";
 import { longMethodStructure } from "../analysis/long_method_structure.js";
+import { scan } from "./scan.js";
 import { assertTaskOpen } from "./lifecycle.js";
 import {
   BridgeContext, BridgeError, allowedProduction, configurationDigest,
@@ -58,21 +62,14 @@ export function openWorkspace(ctx: BridgeContext, params: Json, run: string): Js
   freshCopy(stage, editDirectory, true);
   const editBaseline = snapshot(editDirectory);
   if (Object.keys(editBaseline).some(isTest)) throw new BridgeError("INVALID_INPUT", "编辑副本包含测试文件");
-  const prompt = editPrompt(readText(path.join(taskDir, "refactor-prompt.md")), taskDir, stage, editDirectory);
-  let draftFile: string | undefined;
-  if (prepared.platformVerification && prepared.issue?.smellType === "long-method") {
+  let advice = "";
+  if (prepared.platformVerification && ["code-clone", "feature-envy"].includes(prepared.issue?.smellType)) {
     const task = taskFromJson(readJson(path.join(taskDir, "task.json")));
-    const editTarget = safePath(editDirectory, path.join(editDirectory, prepared.targetRelativePath));
-    const { draft, draftKind } = longMethodStructure(task, readText(editTarget), true);
-    if (typeof draft === "string") {
-      draftFile = path.join(run, "prompts", "refactor-draft.ets");
-      writeText(draftFile, draft);
-      const focus = draftKind === "builder" ? "调用位置、原始状态读取和完整修饰符链" : "提前返回、参数类型、副作用顺序和异常路径";
-      writeText(promptFile, `平台从本轮源码整理了同宿主提取草稿。草稿：${draftFile}\n` +
-        `先核对草稿与 ${editTarget} 的差异，确认${focus}保持后，将草稿复制到该编辑副本的目标文件。保留草稿已明确补齐的语句分号，遇到有证据的冲突再定向修改。草稿必须经过本轮全部验收。\n\n` + prompt);
-    }
+    const hosts = [prepared.targetRelativePath, ...task.target.related_targets.map(r => projectRelativePath(task, r.filePath))];
+    advice = adviceCommand(run) + prepareAdvice(run, stage, Object.keys(prepared.baselineFiles), hosts);
   }
-  if (!draftFile) writeText(promptFile, prompt);
+  const prompt = editPrompt(advice + readText(path.join(taskDir, "refactor-prompt.md")), taskDir, stage, editDirectory);
+  writeText(promptFile, prompt);
   unchanged(ctx, preparedRun, prepared);
   const workspaceId = path.basename(run);
   writeJson(path.join(run, "workspace.json"), {
@@ -81,8 +78,72 @@ export function openWorkspace(ctx: BridgeContext, params: Json, run: string): Js
     ...(reusePreparedStage ? { reusePreparedStage } : {}),
     editBaseline, artifactFiles: snapshot(taskDir), validations: 0,
   });
-  return { workspaceId, taskHandle: prepared.taskHandle, editDirectory, promptFile, runDirectory: run, ...(draftFile ? { draftFile } : {}),
+  return { workspaceId, taskHandle: prepared.taskHandle, editDirectory, promptFile, runDirectory: run,
     scanScope: prepared.scanScope, maxRepairAttempts: MAX_VALIDATIONS - 1 };
+}
+
+/** Optional advice is isolated from the editable and frozen workspaces.
+ * A failed, partial or unavailable detector must never endorse a draft. */
+export async function openVerifiedWorkspace(ctx: BridgeContext, params: Json, run: string): Promise<Json> {
+  const opened = openWorkspace(ctx, params, run);
+  const [, prepared] = loadRun(ctx, params.taskHandle, "prepared.json");
+  const { promptFile, editDirectory } = opened;
+  const taskDir = path.join(run, "backend");
+  const prompt = readText(promptFile);
+  let draftFile: string | undefined;
+  if (prepared.platformVerification && ["long-method", "feature-envy"].includes(prepared.issue?.smellType)) {
+    const task = taskFromJson(readJson(path.join(taskDir, "task.json")));
+    const editTarget = safePath(editDirectory, path.join(editDirectory, prepared.targetRelativePath));
+    const source = readText(editTarget);
+    const extension = extensionDraft(task, source);
+    const { draft, draftKind } = extension ? { draft: extension, draftKind: "extension" } : task.smell_type === "feature-envy"
+      ? { draft: guardedTransferDraft(task, source), draftKind: "transfer" }
+      : longMethodStructure(task, source, true);
+    if (typeof draft === "string") {
+      const check = path.join(run, "draft-check");
+      const root = path.join(check, path.basename(prepared.originalRoot));
+      try {
+        freshCopy(editDirectory, root, true);
+        const file = safePath(root, path.join(root, prepared.targetRelativePath));
+        writeText(file, draft);
+        const evidence = await scan(new BridgeContext(ctx.config, root, ctx.scanner,
+          event => ctx.log(JSON.stringify(event) + "\n")),
+          { files: [file], rules: [task.rule] }, path.join(check, "report"));
+        const detectorClean = draftIsClean(evidence, file, task.rule, task.target.symbol, draft, changedCurrentLines(editTarget, file));
+        const envy = readJson(path.join(taskDir, "risk-report.json")).featureEnvyAnalysis;
+        const ownershipChanged = draftKind !== "transfer" || reducesForeignReads(source, draft, envy?.receiver);
+        const accepted = detectorClean && ownershipChanged;
+        writeJson(path.join(check, "decision.json"), { accepted, detectorClean,
+          ...(draftKind === "transfer" ? { reducedReceiverAccess: ownershipChanged } : {}),
+          report: evidence.reportPath, rule: task.rule });
+        if (!ownershipChanged) {
+          writeText(promptFile, "平台已排除仅把读写拆到同一宿主多个私有方法的方案，整个文件对外部对象的依赖没有减少。请保留原入口，由数据所属类型承担源字段读取。若两端类型来自不同模块，逐项核对声明；可由来源方按原顺序调用显式类型的写入回调，目标方负责原地更新。不得通过改名、拆小或换别名规避检测。\n\n" + prompt);
+        }
+        if (!accepted) return opened;
+      } catch (e) {
+        ctx.log("无法确认草稿消除异味，按原始提示继续 " + String(e) + "\n");
+        return opened;
+      }
+      draftFile = path.join(run, "prompts", "refactor-draft.ets");
+      writeText(draftFile, draft);
+      const focus = draftKind === "extension" ? "扩展绑定类型、调用位置及全部修饰符的参数和原顺序" :
+        draftKind === "transfer" ? "私有方法仅在原非空条件下同步调用、原地逐项读写顺序和对象身份" :
+        draftKind === "builder" ? "调用位置、原始状态读取和完整修饰符链" : "提前返回、参数类型、副作用顺序和异常路径";
+      writeText(promptFile, `平台从本轮源码整理了同宿主提取草稿。草稿：${draftFile}\n` +
+        `先核对草稿与 ${editTarget} 的差异，确认${focus}保持后，将草稿复制到该编辑副本的目标文件。保留草稿已明确补齐的语句分号，遇到有证据的冲突再定向修改。草稿必须经过本轮全部验收。\n\n` + prompt);
+    }
+  }
+  return draftFile ? { ...opened, draftFile } : opened;
+}
+
+export function draftIsClean(evidence: Json, target: string, rule: string, symbol: string | null,
+  draft: string, changed: Set<number>): boolean {
+  return evidence.scannedFiles?.length === 1 && evidence.scannedFiles[0] === target &&
+    evidence.rules?.includes(rule) && Array.isArray(evidence.issues) && evidence.issues.every((issue: Json) => {
+      const reported = reportedSymbol(issue.message ?? "");
+      return reported && issue.absolutePath === target && issue.rule === rule && Number.isInteger(issue.startLine) &&
+        !symbolMatches(reported, symbol) && !issueTouchesChangedSymbol(draft, reported, issue.startLine, changed);
+    });
 }
 
 /** Synchronous submission rejection, before starting a validator or any subprocess. */
@@ -142,6 +203,9 @@ export async function validateWorkspace(
     for (const name of changed) copyFile(safePath(edit, path.join(edit, name)), path.join(incoming, name));
     if (!same(snapshot(incoming), overlay) || !same(snapshot(edit), submitted))
       throw new BridgeError("WORKSPACE_CHANGED", "复制期间编辑内容变化，请停止编辑后重新验收");
+    const checks = inspectSubmission(workspaceStage, incoming, changed);
+    writeJson(path.join(run, "source-check.json"), { ...checks, digests: overlay, attempt: workspace.validations });
+    if (checks.warnings.length) ctx.log("提交前源码自查（提示）\n" + checks.warnings.slice(0, 10).join("\n") + "\n");
     copyProject(path.join(preparedRun, "baseline"), stage);
     if (!fs.existsSync(path.join(workspaceTask, "baseline-test-plan.json")))
       throw new BridgeError("CANDIDATE_CHANGED", "工作区缺少冻结选测计划");
@@ -192,13 +256,19 @@ export async function validateWorkspace(
       repairEligible = !!failure.repairable && workspace.validations < MAX_VALIDATIONS;
       if (repairEligible) {
         repairPromptFile = path.join(workspaceRun, "prompts", `repair-${attempt + 1}.md`);
+        const report = checks.warnings.length ? "本轮自动源码检查提示，先核对实际风险，保留已通过的修复\n" +
+          checks.warnings.slice(0, 10).join("\n") + "\n" : "";
+        const facts = repairFacts(failure);
+        const history = repairHistory(workspace.repairFacts ?? [], facts);
+        workspace.repairFacts = [...(workspace.repairFacts ?? []), facts];
+        const advice = fs.existsSync(path.join(workspaceRun, "prompts/source-profile.json")) ? adviceCommand(workspaceRun) : "";
         const recurrence = task.smell_type === "feature-envy"
           ? recurringEnvyAdvice(workspace.previousSmell ?? {}, failure) : "";
         if (failure.stage === "smell") workspace.previousSmell = {
           stage: failure.stage, issues: failure.issues.slice(0, 8).map((row: Json) => ({ reason: row.reason })),
         };
-        writeText(repairPromptFile, editPrompt(buildRepairPrompt(task, readJson(path.join(taskDir, "risk-report.json")),
-          failure, attempt + 1, ctx.config.linterMode ?? "required", prepared.platformVerification ? "platform" : "agent") + recurrence, taskDir, stage, edit));
+        writeText(repairPromptFile, editPrompt(report + advice + history + recurrence + buildRepairPrompt(task, readJson(path.join(taskDir, "risk-report.json")),
+          failure, attempt + 1, ctx.config.linterMode ?? "required", prepared.platformVerification ? "platform" : "agent"), taskDir, stage, edit));
       }
     }
     const response = freezeCandidate(ctx, run, stage, original, preparedRun, prepared, result, prepared.configDigest, frozenSource);

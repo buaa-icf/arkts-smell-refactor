@@ -35,6 +35,32 @@ async function deviceProcesses(device: TestEmulator) {
   });
 }
 
+// Only a Hypium timeout followed by a busy UI driver in setup can be
+// attributed to a leaked operation. Never replay a lone timeout or assertion.
+export function uiOperationOverlap(failures: { suite: string; details: string; result: string }[],
+  summary?: { failures: number; errors: number }): boolean {
+  if (failures.length < 2 || summary?.failures !== 0 || summary.errors !== failures.length) return false;
+  return failures.every(({ suite, details, result }, i) => result === "Error" && suite === failures[0].suite &&
+    (i === 0
+      ? /^Error in [^,\r\n]+, execute timeout \d+ms\s*$/im.test(details)
+      : /^Error in [^,\r\n]+, uitest-api (?:dose|does) not allow calling concurrently, current processing:\s*[\w.]+, incoming:\s*[\w.]+, error in beforeEach function\s*$/im.test(details)) &&
+    !/\b(?:expect|assertion|expected|assert)\b/i.test(details));
+}
+
+// Keep the device queue lock until the previous UI session has exited.
+// An ambiguous device or a still-live session is never a clean retry site.
+export async function uiSessionEnded(device: TestEmulator): Promise<boolean> {
+  if (!localPort(device.target)) return false;
+  for (let n = 0; n < 3; n++) {
+    if (await identifyEmulator(device.hdc, device.cwd, device.env) !== device.target) return false;
+    const sessions = await deviceProcesses(device);
+    if (!sessions) return false;
+    if (!sessions.length) return true;
+    if (n < 2) await delay(350);
+  }
+  return false;
+}
+
 export async function orphanedUiTest(device: TestEmulator): Promise<number[] | undefined> {
   if (!localPort(device.target)) return;
   if (await identifyEmulator(device.hdc, device.cwd, device.env) !== device.target) return;

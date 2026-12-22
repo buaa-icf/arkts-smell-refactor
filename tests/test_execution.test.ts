@@ -504,7 +504,7 @@ test("Local Test 要求新报告，证据存入本轮独立目录", async (t) =>
   assert.equal(results.status, "PASS");
 });
 
-for (const mode of ["orphan", "reported", "repeated", "restart-error", "active", "assertion"] as const) {
+for (const mode of ["orphan", "reported", "overlap", "partial", "repeated", "restart-error", "active", "assertion"] as const) {
   test(`UiTest 只在确认孤儿进程后恢复并重试（${mode}）`, async t => {
     const root = fixture(t), p = makeProject(root);
     suite(p.source, "instrument");
@@ -529,6 +529,7 @@ for (const mode of ["orphan", "reported", "repeated", "restart-error", "active",
     const artifacts = path.join(p.source, "feature/.test/default/intermediates/ohosTest/coverage_data");
     const script = path.join(root, "hvigor.cjs");
     const assertion = "class=PageTest\ntest=case1\nexpected 2 but got 1\nresult=Failure\nTests run: 1, Failure: 1, Error: 0, Pass: 0\n";
+    const overlap = "class=PageTest\ntest=a\nError in a, execute timeout 5000ms\nresult=Error\ntest=b\nError in b, uitest-api dose not allow calling concurrently, current processing:Driver.click, incoming: On.text, error in beforeEach function\nresult=Error\nTests run: 2, Failure: 0, Error: 2, Pass: 0\n";
     const reported = "class=PageTest\ntest=case1\nCan not connect to AAMS, RET_ERR_CONNECTION_EXIST\nresult=Error\nTests run: 1, Failure: 0, Error: 1, Pass: 0\n";
     writeText(script, `
       const fs = require('node:fs');
@@ -537,7 +538,7 @@ for (const mode of ["orphan", "reported", "repeated", "restart-error", "active",
       const recovered = fs.existsSync(${JSON.stringify(recoveryMarker)});
       if (recovered && !fs.existsSync(${JSON.stringify(lock)})) process.exit(99);
       const passed = recovered && ${mode !== "repeated"};
-      const report = passed ? ${JSON.stringify(success())} : ${JSON.stringify(mode === "assertion" ? assertion : mode === "reported" ? reported : "")};
+      const report = passed ? ${JSON.stringify(mode === "overlap" ? "class=PageTest\ntest=a\nresult=Success\ntest=b\nresult=Success\nTests run: 2, Failure: 0, Error: 0, Pass: 2\n" : success())} : ${JSON.stringify(mode === "assertion" ? assertion : mode === "reported" ? reported : mode === "overlap" || mode === "partial" ? overlap : "")};
       if (report) fs.writeFileSync(dir + '/test_result.txt', report);
       fs.writeFileSync(dir + '/coverage.log', report
         ? 'OHOS_REPORT_RESULT: done\\nTestFinished-ResultCode: 0'
@@ -563,13 +564,20 @@ for (const mode of ["orphan", "reported", "repeated", "restart-error", "active",
       assert.equal(first.reason, "missing fresh test_result.txt");
       return;
     }
-    if (mode === "orphan" || mode === "reported" || mode === "repeated") {
+    if (mode === "partial") {
+      assert.equal(calls, 1);
+      assert.equal(code, 3);
+      assert.equal(readJson(path.join(p.taskDir, "test-results.json")).jobs[0].classification, "TEST_UITEST_REPLAY_MISMATCH");
+      return;
+    }
+    if (mode === "orphan" || mode === "reported" || mode === "overlap" || mode === "repeated") {
       assert.equal(calls, 1);
       assert.equal(code, mode === "repeated" ? 3 : 0);
       const receipt = readJson(path.join(p.taskDir, "test-results.json")).jobs[0];
       const first = readJson(receipt.deviceRecovery.firstAttempt);
-      assert.equal(first.status, "BLOCKED");
-      if (mode === "reported") assert.equal(first.classification, "TEST_UITEST_CONNECTION_BUSY");
+      assert.equal(first.status, mode === "overlap" ? "FAIL" : "BLOCKED");
+      if (mode === "overlap") assert.equal(first.classification, "TEST_UITEST_OPERATION_OVERLAP");
+      else if (mode === "reported") assert.equal(first.classification, "TEST_UITEST_CONNECTION_BUSY");
       else assert.match(fs.readFileSync(first.artifacts["coverage.log"], "utf8"), /App died/);
       assert.equal(receipt.status, mode === "repeated" ? "BLOCKED" : "PASS");
       assert.notEqual(first.progressFile, receipt.progressFile);

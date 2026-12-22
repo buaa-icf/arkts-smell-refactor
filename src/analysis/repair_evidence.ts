@@ -4,6 +4,31 @@ import { mask, symbolRegion } from "./source.js";
 import { isFile, readText, within } from "../utils.js";
 import fs from "node:fs";
 
+// Persist concise diagnostics across stage changes. No absolute run paths,
+// logs or line numbers in keys: a moved failure is still actionable.
+export function repairFacts(failure: Json): string[] {
+  return [...new Set<string>((failure.issues ?? []).map((i: Json) => {
+    const text = String(i.rule || i.message || i.reason || i.category || "");
+    const key = /\barkts-[\w-]+/i.exec(text)?.[0] ??
+      /feature-envious toward '([^']+)'/.exec(text)?.[0] ??
+      /^Code Clone Type-\d+/.exec(text)?.[0] ?? text;
+    return key ? failure.stage + " " + key.replace(/\s+/g, " ").slice(0, 160) : "";
+  }).filter(Boolean))].slice(0, 6);
+}
+
+export function repairHistory(history: string[][], current: string[]): string {
+  if (!history.length) return "";
+  const prior = new Set(history.flat());
+  const recurring = current.filter(f => prior.has(f));
+  const notes = ["前轮已失败的检查，请保留对应修复，避免来回回退", ...history.map((h,i) => (i+1) + ". " + h.join(" / "))];
+  if (recurring.length) notes.push("重复命中 " + recurring.join(" / ") + "。更换抽取边界，避免只改名、换文件或照搬同一实现。");
+  if ([...prior, ...current].some(k => k.startsWith("build ")))
+    notes.push("类型修复优先回到原调用的真实上下文。对象字面量留在原构造参数内或用已有具名类型，未知 API 不猜导入。不同模块同名类型先核对声明，跨边界传原有具名类型或明确的标量。");
+  if ([...prior].some(k => /overusing-custom-component/.test(k)))
+    notes.push("不要恢复已被拒绝的纯展示组件，保留原状态所有权并用 @Builder 共享布局。");
+  return notes.join("\n") + "\n";
+}
+
 // Derive advice from the failed candidate, not stale coordinates in the dataset.
 export function movedAccesses(task: RefactorTask, findings: Json[]): string[] {
   if (task.smell_type !== "feature-envy") return [];
