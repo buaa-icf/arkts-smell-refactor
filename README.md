@@ -1,5 +1,15 @@
 # ArkTS 代码异味重构与验证工具
 
+**从 GitHub 下载源码时**，选择 `main` 分支。当前交付版本为 **0.5.4**，包含 2026 年 12 月 22 日的重构与验收修复。解压源码后，在仓库根目录用 Node.js 22 或更高版本执行以下命令，生成可安装的 Skill 及批测附件。
+
+```powershell
+npm ci
+npm run package:skill
+.\releases\run_batch_100.ps1 -SkillDirectory .\releases\arkts-smell-refactor -ListOnly
+```
+
+在 `releases/arkts-smell-refactor/package-manifest.json` 中核对 `version`。更新源码后请重新打包。批测时使用本次生成的 Skill，避免加载本机已安装的旧版本。三个业务工程均使用 `main` 分支，批测参数见第 8 节。
+
 **安装 Skill（Windows）：** 下载发行 ZIP → 完整解压 → 双击根目录的 **install.bat** → 重启 DevEco Code，在业务工程中加载 arkts-smell-refactor。需要 PATH 中可用的 Node.js **20.19+**；缺失或版本过低时会提示并结束。已有安装会自动备份升级，保留工具设置。安装和运行使用批处理及包内 JavaScript，**无需 TypeScript、npm 或开发仓库**。详见 [安装向导](skills/arkts-smell-refactor/INSTALL.txt) 和 [Skill 使用说明](skill-adapter/README.md)。
 
 [Skill 对话方案（试验版）](skill-adapter/README.md) 由外层 DevEco Code 调度重构和返修子 Agent，共享后端提供编辑副本、验收、独立审查及应用/回滚。目标工程由当前目录或 --project 选择；流程首先预检，缺少 SDK、工具或审查模型配置时报告并终止。

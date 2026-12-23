@@ -13,6 +13,13 @@ const sourceLauncher = path.join(
   repository,
   "skills/arkts-smell-refactor/scripts/run.mjs",
 );
+test("Windows installer keeps CRLF in source archives even without Git checkout conversion", () => {
+  const entry = path.join(repository, "skills/arkts-smell-refactor/install.bat");
+  const script = fs.readFileSync(entry, "utf8");
+  assert.ok(script.includes("\r\n"));
+  assert.doesNotMatch(script, /(?<!\r)\n/);
+});
+
 function setup(t: TestContext) {
   const base = fixture(t);
   const source = path.join(base, "完整 Skill & 制品 (测试)!");

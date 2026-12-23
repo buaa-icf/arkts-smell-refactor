@@ -1,0 +1,2 @@
+# Keep CRLF in the Git blob so ZIP downloads work in Windows cmd.exe.
+skills/arkts-smell-refactor/install.bat -text whitespace=cr-at-eol
