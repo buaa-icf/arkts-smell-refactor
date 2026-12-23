@@ -288,16 +288,20 @@ test("relative HomeCheck ignores are anchored to source instead of task build pa
   );
 });
 
-function scannerFixture(f: ReturnType<typeof setup>, scenario: string) {
+function scannerFixture(f: ReturnType<typeof setup>, scenario: string, cloneReports?: { baseline: Json[]; candidate: Json[] }) {
   writeText(
     f.scanner,
     `const fs=require('node:fs'),path=require('node:path');
 const [home,project,rules,summary]=process.argv.slice(2);
 const p=JSON.parse(fs.readFileSync(project,'utf8')),r=JSON.parse(fs.readFileSync(rules,'utf8'));
 const selected=Object.keys(r.extRuleSet[0].extRules), mode=${JSON.stringify(scenario)};
+const cloneReports=${JSON.stringify(cloneReports)};
 fs.mkdirSync(path.dirname(summary),{recursive:true});
-fs.writeFileSync(summary,JSON.stringify({runner:'direct-homecheck',success:mode!=='failed-summary',requestedRules:selected,loadedRules:mode==='unloaded'?[]:selected}));
-fs.writeFileSync(path.join(path.dirname(summary),'issuesReport.json'),JSON.stringify(mode==='remaining'?[{filePath:p.checkFiles[0],messages:[{line:2,rule:selected[0],message:"Method 'update' is too long"}]}]:[]));
+const files=p.checkFiles.map(file=>path.resolve(p.projectPath,file));
+fs.writeFileSync(summary,JSON.stringify({runner:'direct-homecheck',success:mode!=='failed-summary',requestedRules:selected,loadedRules:mode==='unloaded'?[]:selected,scannedFiles:files,excludedFiles:[]}));
+const report=cloneReports ? cloneReports[path.basename(path.resolve(p.projectPath))==='baseline'?'baseline':'candidate']
+  : mode==='remaining'?[{filePath:p.checkFiles[0],messages:[{line:2,rule:selected[0],message:"Method 'update' is too long"}]}]:[];
+fs.writeFileSync(path.join(path.dirname(summary),'issuesReport.json'),JSON.stringify(report));
 fs.writeFileSync(path.join(path.dirname(summary),'HomeCheck.log'),
 (mode==='exception'?'[ERROR] [HomeCheck] checker failed\\n':'')+
 '[CheckEntry] File count: '+(mode==='partial'?0:p.checkFiles.length)+'\\n'+
@@ -503,6 +507,64 @@ test("smell candidate gate distinguishes remaining smell from tool failure witho
   scannerFixture(f, "success");
   assert.equal(await smellCandidateGate(ctx, dir, stage), 0);
 });
+test("clone gate accepts only verified unchanged baseline pairs outside the selected ranges", async (t) => {
+  const f = setup(t), left = f.record.filePath, right = "entry/src/main/ets/Peer.ets";
+  const rule = "@extrulesproject/code-clone-fragment-check";
+  const report = (pairs: number[][]) => [{ filePath: left, messages: pairs.map(([a, b, c, d]) => ({
+    line: a, rule, message: `Code Clone Type-2 (different classes): Page.ets:${a}-${b} is similar to ${right}:${c}-${d}.`,
+  })) }];
+  const initial = [
+    "let goal = 1;", "goal += 2;", "",
+    "let neighbor = 2;", "neighbor += 1;", "",
+    "let alternate = 3;", "alternate += 4;",
+  ].join("\n") + "\n";
+  writeText(f.target, initial);
+  writeText(path.join(f.root, right), initial);
+  const [selected] = normalizeIssues(report([[1, 2, 1, 2]]), f.root);
+  const run = f.ctx.createRun("task.prepare");
+  prepareCandidate(f.ctx, { issue: selected }, run);
+  const dir = path.join(run, "backend"), stage = readJson(path.join(dir, "task.json")).project_root;
+  const base = path.join(run, "baseline");
+  const ctx = new BridgeContext(f.config, stage, f.scanner, () => {});
+  writeText(path.join(stage, left), "// inserted before all ranges\n" + initial);
+  const baseline = report([[1, 2, 1, 2], [4, 5, 4, 5]]);
+  scannerFixture(f, "success", { baseline, candidate: report([[5, 6, 4, 5]]) });
+  assert.equal(await smellCandidateGate(ctx, dir, stage, base), 0);
+  assert.equal(readJson(path.join(dir, "smell-evidence.json")).unchangedBaselineClones, 1);
+  scannerFixture(f, "success", { baseline, candidate: report([[2, 3, 1, 2], [5, 6, 4, 5], [8, 9, 7, 8]]) });
+  assert.equal(await smellCandidateGate(ctx, dir, stage, base), 1);
+  assert.deepEqual(readJson(path.join(dir, "smell-after.json")).map((row: Json) => row.line), [2, 8]);
+  writeText(path.join(stage, left), "// inserted before all ranges\n" + initial.replace("neighbor += 1", "neighbor += 2"));
+  scannerFixture(f, "success", { baseline, candidate: report([[5, 6, 4, 5]]) });
+  assert.equal(await smellCandidateGate(ctx, dir, stage, base), 1);
+});
+test("clone gate verifies missing baseline windows only outside target methods with intact peers", async t => {
+  const f = setup(t), left = f.record.filePath, right = "entry/src/main/ets/Second.ets";
+  const report = (a: number, b: number, method: string) => [{filePath:left, messages:[{
+    line:a, rule:"@extrulesproject/code-clone-fragment-check",
+    message:"Code Clone Type-2 (different classes): Page.ets > First." + method + "():" + a + "-" + (a+1) +
+      " is similar to " + right + " > Second." + method + "():" + b + "-" + (b+1) + ".",
+  }]}];
+  const source = (owner:string) => "class " + owner +
+    " {\n  work() {\n    run();\n    next();\n  }\n  other() {\n    before();\n    after();\n  }\n}\n";
+  writeText(f.target,source("First"));
+  writeText(path.join(f.root,right),source("Second"));
+  const [selected] = normalizeIssues(report(3,3,"work"),f.root);
+  const run = f.ctx.createRun("task.prepare");
+  prepareCandidate(f.ctx,{issue:selected},run);
+  const dir = path.join(run,"backend"), stage = readJson(path.join(dir,"task.json")).project_root;
+  const base = path.join(run,"baseline"), ctx = new BridgeContext(f.config,stage,f.scanner,()=>{});
+  writeText(path.join(stage,left),"// shifted\n"+source("First"));
+  scannerFixture(f,"success",{baseline:[],candidate:report(8,7,"other")});
+  assert.equal(await smellCandidateGate(ctx,dir,stage,base),0);
+  assert.equal(readJson(path.join(dir,"smell-evidence.json")).unchangedMembers.length,1);
+  scannerFixture(f,"success",{baseline:[],candidate:report(4,3,"work")});
+  assert.equal(await smellCandidateGate(ctx,dir,stage,base),1);
+  writeText(path.join(stage,right),source("Second").replace("before();","altered();"));
+  scannerFixture(f,"success",{baseline:[],candidate:report(8,7,"other")});
+  assert.equal(await smellCandidateGate(ctx,dir,stage,base),1);
+});
+
 test("actual candidate runner orchestrates controlled child tools, progress and review in staging only", async (t) => {
   const f = setup(t),
     p = prepare(f),

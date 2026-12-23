@@ -60,6 +60,19 @@ test("未选档位时不写入 reasoning_effort", () => {
   assert.equal(config(env).provider, undefined);
   assert.equal(config(env).disabled_providers, undefined);
 });
+test("独立评审使用精简的只读角色并沿用角色档位和已有读权限", () => {
+  const input = { DEVECO_CONFIG_CONTENT: JSON.stringify({
+    permission: { read: "deny" },
+    agent: { "arkts-review": { options: { reasoningEffort: "low" } } },
+  }) } as NodeJS.ProcessEnv;
+  const env = agentEnvironment(input, { role: "review" });
+  const reviewer = config(env).agent["arkts-review"];
+  assert.equal(reviewer.mode, "primary");
+  assert.deepEqual(reviewer.options, { reasoningEffort: "low" });
+  assert.deepEqual(reviewer.permission, { "*": "deny", read: "deny", external_directory: "deny" });
+  assert.deepEqual(reviewer.tools, { "*": false, read: true });
+  assert.match(reviewer.prompt, /依据输入中的风险和证据核对等价性/);
+});
 test("保留本机提供者配置，仅约束任务工具与内置技能入口", () => {
   const env = agentEnvironment(
     {

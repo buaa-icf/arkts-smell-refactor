@@ -48,7 +48,9 @@ test("显式风格规则摘要包含 off 语义与具体生成检查", (t) => {
   assert.match(guidance, /off\/0 表示该项关闭/);
   assert.match(guidance, /生成与交回前检查/);
   assert.match(guidance, /semi 已启用/);
+  assert.match(guidance, /独立调用.*Builder 调用/);
   assert.match(guidance, /必须有前导下划线/);
+  assert.match(guidance, /没有显式 private 的方法（含 @Builder）.*default 规则/);
   assert.doesNotMatch(guidance, /no-any/, "非风格规则不进入摘要");
   assert.match(guidance, /files: /);
 });

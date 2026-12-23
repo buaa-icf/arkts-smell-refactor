@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { Json } from "./models.js";
 import {
@@ -63,6 +64,54 @@ export function freezeTestPlan(taskDir: string, root: string): void {
       error: String(e),
     });
   }
+}
+
+/** Move pre-edit selection to a new validation copy without selecting against edited source. */
+export function relocateFrozenTestPlan(
+  sourceTaskDir: string,
+  destinationTaskDir: string,
+  sourceRoot: string,
+  destinationRoot: string,
+  sourceSnapshotRoot?: string,
+): void {
+  sourceRoot = path.resolve(sourceRoot);
+  destinationRoot = path.resolve(destinationRoot);
+  const sourceTaskFile = path.join(sourceTaskDir, "task.json"),
+    destinationTaskFile = path.join(destinationTaskDir, "task.json"),
+    original = readJson(sourceTaskFile),
+    destination = readJson(destinationTaskFile),
+    frozen = readJson(path.join(sourceTaskDir, "baseline-test-plan.json"));
+  const stale = (message: string): never => { throw new Error("TEST_PLAN_STALE: " + message); };
+  if (frozen.sourceRoot !== sourceRoot || frozen.taskSha256 !== hash(sourceTaskFile) ||
+      (original.project_root ?? original.projectRoot) !== sourceRoot ||
+      (destination.project_root ?? destination.projectRoot) !== destinationRoot) {
+    stale("frozen task or source root changed during relocation");
+  }
+  // copyArtifacts relocates the staging parent, including workspace_root and absolute task paths.
+  const rewrite = (value: Json): Json => JSON.parse(JSON.stringify(value)
+    .replaceAll(JSON.stringify(path.dirname(sourceRoot)).slice(1, -1), JSON.stringify(path.dirname(destinationRoot)).slice(1, -1))
+    .replaceAll(path.dirname(sourceRoot).replaceAll("\\", "/"), path.dirname(destinationRoot).replaceAll("\\", "/")));
+  if (JSON.stringify(rewrite(original)) !== JSON.stringify(destination))
+    stale("destination task differs from the original task beyond staging paths");
+  // A caller may supply a manifest-verified reconstruction after clearing the
+  // old staging cache. Existing staging must still pass its own hash checks.
+  const testSourceRoot = fs.existsSync(sourceRoot) ? sourceRoot : sourceSnapshotRoot ?? sourceRoot;
+  for (const [file, digest] of Object.entries(frozen.testHashes ?? {})) {
+    if (!file || path.isAbsolute(file) || file.includes("\\") || file.includes(":") ||
+        file.split("/").some(part => !part || part === ".." || part === ".")) stale("invalid frozen test path");
+    for (const root of [testSourceRoot, destinationRoot]) {
+      const absolute = path.resolve(root, file);
+      if (!within(absolute, root) || !isFile(absolute) ||
+          !within(fs.realpathSync(absolute), fs.realpathSync(root)) || hash(absolute) !== digest)
+        stale("original test changed: " + file);
+    }
+  }
+  // Keep a pre-edit selection error as evidence; the test gate will report BLOCKED.
+  writeJson(path.join(destinationTaskDir, "baseline-test-plan.json"), {
+    ...rewrite(frozen),
+    sourceRoot: destinationRoot,
+    taskSha256: hash(destinationTaskFile),
+  });
 }
 export const TEST_KINDS: Record<string, [string, string]> = {
   local: ["src/test", "test"],
@@ -275,6 +324,10 @@ export function buildTestPlan(
   for (const [name, r] of modules)
     for (const kind of kinds) {
       const files = testFiles(r, kind).filter((file) => {
+        if (mode === "auto-test" && !mask(readText(file), false).trim()) {
+          excludedTests.push({ module: name, kind, filePath: relative(file, root), reason: "empty-source-no-test-cases" });
+          return false;
+        }
         if (mode !== "auto-test" || !isSdkTemplateTest(file)) return true;
         excludedTests.push({
           module: name,
@@ -437,6 +490,7 @@ export function buildTestPlan(
       throw new Error(`No runnable test files in affected module: ${name}`);
   }
   if (frozen) {
+    const frozenJobs: Json[] = [];
     for (const job of frozen.plan.jobs) {
       const registered =
         inventory.get(JSON.stringify([job.module, job.kind])) ?? [];
@@ -448,26 +502,21 @@ export function buildTestPlan(
         throw new Error(
           "TEST_PLAN_STALE: baseline test is no longer registered",
         );
-      const duplicate = jobs.find(
+      const index = jobs.findIndex(
         (j) =>
           j.kind === job.kind &&
           j.module === job.module &&
           j.scope === job.scope,
       );
-      if (duplicate) {
-        duplicate.frozenBeforeRefactor = true;
-        duplicate.reason = job.reason;
-        duplicate.testFiles = unique([
-          ...duplicate.testFiles,
-          ...job.testFiles,
-        ]);
-        duplicate.expectedSuites = unique([
-          ...duplicate.expectedSuites,
-          ...job.expectedSuites,
-        ]);
-      } else jobs.push({ ...job, frozenBeforeRefactor: true });
+      const duplicate = index >= 0 ? jobs.splice(index, 1)[0] : undefined;
+      frozenJobs.push({
+        ...job,
+        frozenBeforeRefactor: true,
+        testFiles: unique([...job.testFiles, ...(duplicate?.testFiles ?? [])]),
+        expectedSuites: unique([...job.expectedSuites, ...(duplicate?.expectedSuites ?? [])]),
+      });
     }
-    jobs.sort((a, b) => Number(!!b.frozenBeforeRefactor) - Number(!!a.frozenBeforeRefactor));
+    jobs.unshift(...frozenJobs);
     selectionEvidence.unshift(...(frozen.plan.selectionEvidence ?? []));
     selectionWarnings.unshift(...(frozen.plan.selectionWarnings ?? []));
     excludedTests.unshift(...(frozen.plan.excludedTests ?? []));

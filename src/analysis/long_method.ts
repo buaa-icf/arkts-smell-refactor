@@ -11,8 +11,13 @@ export const LONG_METHOD_SCOPE = [
 export function analyzeLongMethod(task: RefactorTask, targetText: string): Json {
   const reported = /Current:\s*(\d+)\s+(lines|statements),\s*Max:\s*(\d+)/i.exec(task.message);
   const { start_line: start, end_line: end } = task.target.range;
+  const structure = longMethodStructure(task, targetText);
   const validRange = Number.isInteger(start) && Number.isInteger(end) && start! > 0 && end! >= start! && end! <= targetText.split(/\r?\n/).length;
-  const fragment = validRange ? rangeText(targetText, start, end) : "";
+  // A declaration-point diagnostic locates the member, but is not its source range.
+  const member = validRange && structure.status === "located" &&
+    structure.target.startLine <= start! && end! <= structure.target.endLine ? structure.target : undefined;
+  const startLine = member?.startLine ?? start, endLine = member?.endLine ?? end;
+  const fragment = validRange ? rangeText(targetText, startLine, endLine) : "";
   const inline = !!fragment && fragment.length <= 12_000;
   return {
     reportedCount: reported ? Number(reported[1]) : null,
@@ -23,11 +28,13 @@ export function analyzeLongMethod(task: RefactorTask, targetText: string): Json 
     recommendedPattern: "在原 class/struct 内按职责提取私有方法或成员 @Builder",
     detectorRules: LONG_METHOD_DETECTOR_RULES,
     scopeConstraints: LONG_METHOD_SCOPE,
-    structure: longMethodStructure(task, targetText),
+    structure,
     targetContext: {
-      startLine: start, endLine: end, inline,
-      ...(inline ? { source: fragment } : { reason: validRange ? "报告范围超过 12000 字符，按目标路径与范围补读，未截断。" : "报告范围缺失或不符合当前源码，按目标符号定向定位。" }),
-      scope: "重构前检测报告范围原文，仅用于定位，不证明精确方法边界、匿名回调身份或重构后计数。",
+      startLine, endLine, inline, locatedMember: Boolean(member),
+      ...(inline ? { source: fragment } : { reason: validRange ? "源码片段超过 12000 字符，按目标路径与范围定向读取，未截断。" : "报告范围缺失或不符合当前源码，按目标符号定向定位。" }),
+      scope: member
+        ? "根据符号与报告位置唯一定位的重构前成员原文，边界来自词法分析。"
+        : "重构前检测报告范围原文，仅用于定位，可能只是声明点或匿名回调锚点。",
     },
     limitations: [
       "本画像不运行 ArkAnalyzer，不能证明当前方法边界、UI 分类或重构后的精确计数。",

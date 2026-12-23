@@ -63,6 +63,8 @@ test("跨宿主初始提示提供原始片段，修复与评审不混入陈旧�
   const initial = buildRefactorPrompt(current, risk);
   assert.match(initial, /raw-context-sentinel/);
   assert.match(initial, /原始跨宿主证据/);
+  assert.match(initial, /隐式构造器。若引入受保护的基类构造器/);
+  assert.match(initial, /返回原类型的工厂回调/);
   for (const prompt of [buildRepairPrompt(current, risk, { stage: "test" }, 1), buildReviewPrompt(current, risk)]) {
     assert(!prompt.includes("raw-context-sentinel"));
     assert(!prompt.includes("原始跨宿主证据"));

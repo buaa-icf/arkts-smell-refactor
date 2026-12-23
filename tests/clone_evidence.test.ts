@@ -95,7 +95,29 @@ test("动态 UI ID 保留完整表达式，不误吞前缀字面量", (t) => {
   assert.equal(evidence.length, 1);
   assert.match(String(evidence[0].expression), /^'a_' \+ this\.index$/);
   assert.equal(evidence[0].line, 6);
+  assert.equal(evidence[0].node, "Text");
+  assert.equal(evidence[0].nodeLine, 5);
   assert.deepEqual(analysis.detectorRules, CLONE_DETECTOR_RULES);
+});
+test("UI 克隆提示区分子节点和容器的 ID 挂载，并保留资源解析边界", (t) => {
+  const root = fixture(t), current = task(root, "code-clone");
+  const source = `struct Panel {
+  build() {
+    Row() {
+      Image($r('app.media.icon'))
+        .id('icon')
+    }
+    .id('container')
+  }
+}
+`;
+  writeText(path.join(root, current.target.file_path), source);
+  current.target.range = { start_line: 3, end_line: 7, column: 1 };
+  const prompt = buildRefactorPrompt(current, { codeCloneAnalysis: analyzeCodeClone(current, source) });
+  assert.match(prompt, /L5=.*icon.*挂在 Image L4/);
+  assert.match(prompt, /L7=.*container.*挂在 Row L3/);
+  assert.match(prompt, /纯展示的共享骨架优先用现有状态模型下的 @Builder/);
+  assert.match(prompt, /保留原模块内的资源解析/);
 });
 test("长字面量指纹与跨实例相同片段作为证据下传", (t) => {
   const root = fixture(t),

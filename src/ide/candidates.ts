@@ -3,8 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Json, Config, RefactorTask, CommandResult } from "../models.js";
 import { taskFromJson } from "../models.js";
+import { batchRecoveryOwner } from "../batch_owner.js";
 import { loadDatasetTasks } from "../dataset.js";
 import { autoConfig, findHarmonyRoot, prepareTask } from "../automatic.js";
+import { readRelatedCloneRanges } from "../analysis/clone_ranges.js";
 import {
   contextFor,
   executePipeline,
@@ -12,6 +14,9 @@ import {
   runGates,
 } from "../runner.js";
 import { prepareReviewMaterials } from "../workspace.js";
+import { relocateFrozenTestPlan } from "../test_plan.js";
+import { readTransaction, withApplicationLock } from "../client/apply.js";
+import type { Candidate } from "../client/types.js";
 import { candidateScanScope, preparedScanScope } from "./scan_scope.js";
 import {
   copyFile,
@@ -40,6 +45,47 @@ import {
   same,
   snapshot,
 } from "./common.js";
+
+/** Use the selected issue's exact target and peers for preparation and baseline tests. */
+export function taskForScannedIssue(
+  issue: Json,
+  original: string,
+  stage: string,
+  inputFile: string,
+): RefactorTask {
+  const targetRelative = relative(issue.absolutePath, original),
+    message = { ...issue.rawMessage };
+  const related = issue.relatedTargets ?? [];
+  for (const r of related) {
+    const replacement = `${path.basename(original)}/${relative(r.filePath, original)}`;
+    for (const old of [
+      r.reportedPath,
+      r.filePath,
+      String(r.reportedPath ?? "").replaceAll("/", "\\"),
+    ].filter(Boolean))
+      message.message = message.message.replaceAll(old, replacement);
+  }
+  message.message = message.message
+    .replaceAll(original, stage)
+    .replaceAll(original.replaceAll("\\", "/"), stage.replaceAll("\\", "/"));
+  writeJson(inputFile, [
+    {
+      filePath: `${path.basename(original)}/${targetRelative}`,
+      sourceProject: path.basename(original),
+      commitHash: issue.commitHash ?? "",
+      messages: [message],
+    },
+  ]);
+  const task = loadDatasetTasks(
+    inputFile,
+    path.dirname(stage),
+  )[0];
+  task.target.related_targets = related.map((r: Json) => ({
+    filePath: `${path.basename(original)}/${relative(r.filePath, original)}`,
+    range: { startLine: r.startLine, endLine: r.endLine },
+  }));
+  return task;
+}
 
 export function prepareCandidate(
   ctx: BridgeContext,
@@ -90,38 +136,14 @@ export function prepareCandidate(
     throw new BridgeError("BASELINE_CHANGED", "创建快照期间工程已变化");
   const stage = path.join(run, "staging", path.basename(original));
   copyProject(saved, stage);
-  const targetRelative = relative(target, original),
-    message = { ...issue.rawMessage };
-  for (const r of related) {
-    const replacement = `${path.basename(original)}/${relative(r.filePath, original)}`;
-    for (const old of [
-      r.reportedPath,
-      r.filePath,
-      String(r.reportedPath ?? "").replaceAll("/", "\\"),
-    ].filter(Boolean))
-      message.message = message.message.replaceAll(old, replacement);
-  }
-  message.message = message.message
-    .replaceAll(original, stage)
-    .replaceAll(original.replaceAll("\\", "/"), stage.replaceAll("\\", "/"));
-  writeJson(path.join(run, "input.json"), [
-    {
-      filePath: `${path.basename(original)}/${targetRelative}`,
-      sourceProject: path.basename(original),
-      commitHash: issue.commitHash ?? "",
-      messages: [message],
-    },
-  ]);
-  const task = loadDatasetTasks(
-    path.join(run, "input.json"),
-    path.dirname(stage),
-  )[0];
-  task.target.related_targets = related.map((r: Json) => ({
-    filePath: `${path.basename(original)}/${relative(r.filePath, original)}`,
-    range: { startLine: r.startLine, endLine: r.endLine },
-  }));
+  const targetRelative = relative(target, original);
+  const task = taskForScannedIssue(issue, original, stage, path.join(run, "input.json"));
+  const cloneRanges = readRelatedCloneRanges(params.cloneRanges);
+  if (task.smell_type === "code-clone" && cloneRanges.length && related.length === 1)
+    task.raw = { ...task.raw, relatedCloneRanges: cloneRanges };
+  const platformVerification = !!(batchRecoveryOwner() && process.env.ARKTS_BATCH_WORKFLOW_SPEC);
   const taskDir = path.join(run, "backend"),
-    { risk } = prepareTask(task, taskDir, ctx.config.linterMode ?? "required");
+    { risk } = prepareTask(task, taskDir, ctx.config.linterMode ?? "required", platformVerification ? "platform" : "agent");
   if (instructions.trim())
     fs.appendFileSync(
       path.join(taskDir, "refactor-prompt.md"),
@@ -140,11 +162,17 @@ export function prepareCandidate(
     risk,
     runDirectory: run,
     instructions,
+    ...(platformVerification ? { platformVerification } : {}),
   };
   writeJson(path.join(run, "prepared.json"), prepared);
   return prepared;
 }
-export function pipelineConfig(ctx: BridgeContext, taskDir: string): Config {
+export function pipelineConfig(
+  ctx: BridgeContext,
+  taskDir: string,
+  mode: "execute" | "validate" = "execute",
+  baseline?: string,
+): Config {
   const task = taskFromJson(readJson(path.join(taskDir, "task.json"))),
     config = autoConfig(
       task,
@@ -153,8 +181,19 @@ export function pipelineConfig(ctx: BridgeContext, taskDir: string): Config {
       readJson(path.join(taskDir, "runtime-smoke-plan.json")),
       readJson(path.join(taskDir, "public-contract-plan.json")),
       ctx.config.linterMode ?? "required",
+      // Validation never edits code. Keep unused editing-agent construction independent
+      // of legacy refactor environment settings; only the reviewer model is relevant.
+      mode === "validate"
+        ? { refactor: { model: "", variant: "" } }
+        : {},
     ),
     settings = path.join(taskDir, "bridge-settings.json");
+  if (mode === "validate") {
+    delete config.refactorAgent;
+    delete config.repairAgent;
+    delete config.agentPolicy?.refactor;
+    config.maxRepairAttempts = 0;
+  }
   writeJson(settings, ctx.config);
   // All candidate/apply checks use the plugin's direct HomeCheck entry rather than the benchmark/CLOC script.
   if (ctx.config.homecheck)
@@ -171,6 +210,7 @@ export function pipelineConfig(ctx: BridgeContext, taskDir: string): Config {
       task.project_root,
       "--scanner",
       ctx.scanner,
+      ...(baseline && task.smell_type === "code-clone" ? ["--baseline-project", baseline] : []),
     ];
   return config;
 }
@@ -246,11 +286,12 @@ export function summarizeFailure(taskDir: string, result: Json): void {
     }
   }
 }
-function copyArtifacts(
+export function copyArtifacts(
   source: string,
   destination: string,
   oldStage: string,
   newStage: string,
+  verifiedSource?: { root: string; files: Record<string, string> },
 ): void {
   fs.mkdirSync(destination, { recursive: true });
   const names = [
@@ -281,6 +322,35 @@ function copyArtifacts(
   for (const dir of ["baseline-production", "runtime-smoke-baseline"])
     if (isDir(path.join(source, dir)))
       copyProject(path.join(source, dir), path.join(destination, dir));
+  // Legacy runs may not have a frozen plan. Preserve it whenever available,
+  // including candidate revalidation and post-application validation.
+  if (isFile(path.join(source, "baseline-test-plan.json"))) {
+    const sourceRoot = taskFromJson(
+      readJson(path.join(source, "task.json")),
+    ).project_root;
+    // Completed runs may discard staging, but never their frozen test selection.
+    // Reuse a fully verified reconstruction without recreating the old cache.
+    let snapshotRoot: string | undefined,
+      sourceMissing = false;
+    try {
+      fs.lstatSync(sourceRoot);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      sourceMissing = true;
+    }
+    if (sourceMissing && verifiedSource) {
+      if (!same(snapshot(verifiedSource.root), verifiedSource.files))
+        throw new BridgeError("CANDIDATE_CHANGED", "重建工程与冻结清单不同");
+      snapshotRoot = verifiedSource.root;
+    }
+    relocateFrozenTestPlan(
+      source,
+      destination,
+      sourceRoot,
+      taskFromJson(readJson(path.join(destination, "task.json"))).project_root,
+      snapshotRoot,
+    );
+  }
 }
 export function freezeCandidate(
   ctx: BridgeContext,
@@ -291,6 +361,7 @@ export function freezeCandidate(
   prepared: Json,
   result: Json,
   digest: string,
+  verifiedSubmission?: Record<string, string>,
 ): Json {
   if (configurationDigest(ctx) !== digest)
     throw new BridgeError(
@@ -303,6 +374,8 @@ export function freezeCandidate(
     after = snapshot(stage),
     deleted = Object.keys(before).filter((p) => !(p in after)),
     changed = Object.keys(after).filter((p) => before[p] !== after[p]);
+  if (verifiedSubmission && !same(after, verifiedSubmission))
+    throw new BridgeError("WORKSPACE_CHANGED", "验收期间源码变化，本轮结果不能封存，请停止编辑后重试");
   if (deleted.length || changed.some((p) => !allowedProduction(p)))
     throw new BridgeError(
       "INVALID_INPUT",
@@ -318,6 +391,9 @@ export function freezeCandidate(
         path.join(preparedRun, "baseline", name),
         path.join(run, "content/before", name),
       );
+    if (hash(dest) !== after[name] || (name in before &&
+        hash(path.join(run, "content/before", name)) !== before[name]))
+      throw new BridgeError("CANDIDATE_CHANGED", "封存期间候选或基线内容变化");
     return {
       relativePath: name,
       kind: ("/" + name).includes("/src/main/resources/")
@@ -351,7 +427,7 @@ export function freezeCandidate(
   writeJson(path.join(run, "candidate.json"), manifest);
   return { candidate: manifest, result, runDirectory: run };
 }
-type PipelineRunner = (
+export type PipelineRunner = (
   ctx: BridgeContext,
   taskDir: string,
   config: Config,
@@ -390,8 +466,9 @@ export async function executeCandidate(
     taskDir,
     path.join(preparedRun, "staging"),
     path.dirname(stage),
+    { root: stage, files: prepared.baselineFiles },
   );
-  const result = await runner(ctx, taskDir, pipelineConfig(ctx, taskDir));
+  const result = await runner(ctx, taskDir, pipelineConfig(ctx, taskDir, "execute", path.join(preparedRun, "baseline")));
   return freezeCandidate(
     ctx,
     run,
@@ -425,6 +502,11 @@ export function loadCandidateForValidation(
     !same(snapshot(path.join(preparedRun, "baseline")), candidate.baselineFiles)
   )
     throw new BridgeError("CANDIDATE_CHANGED", "冻结基线已变化");
+  verifyCandidateContents(run, candidate);
+  return [run, candidate, preparedRun, prepared];
+}
+
+function verifyCandidateContents(run: string, candidate: Json): void {
   if (!candidate.changes?.length)
     throw new BridgeError("INVALID_INPUT", "此记录没有生产代码候选变更");
   const names = new Set<string>();
@@ -462,7 +544,6 @@ export function loadCandidateForValidation(
     changed.some((p) => !names.has(p.toLowerCase()))
   )
     throw new BridgeError("CANDIDATE_CHANGED", "候选变更清单与前后工程不一致");
-  return [run, candidate, preparedRun, prepared];
 }
 export function checkCandidate(ctx: BridgeContext, id: string): Json {
   const [, candidate] = loadCandidateForValidation(ctx, id);
@@ -503,6 +584,7 @@ export async function validateCandidate(
     taskDir,
     path.join(oldRun, "staging"),
     path.dirname(stage),
+    { root: stage, files: candidate.afterFiles },
   );
   for (const item of candidate.changes)
     if (item.beforeSha256)
@@ -525,10 +607,7 @@ export async function validateCandidate(
     readJson(path.join(taskDir, "refactor-changes.json"))
       .changedProductionFiles,
   );
-  const plan = pipelineConfig(ctx, taskDir);
-  delete plan.refactorAgent;
-  delete plan.repairAgent;
-  plan.maxRepairAttempts = 0;
+  const plan = pipelineConfig(ctx, taskDir, "validate", path.join(preparedRun, "baseline"));
   ctx.emit("workflow.changed", {
     status: "正在重新验证冻结候选：执行门禁与评审…",
   });
@@ -553,6 +632,29 @@ export async function validateCandidate(
   writeJson(path.join(run, "candidate.json"), response.candidate);
   return response;
 }
+function verifyCandidatePass(run: string, candidate: Json, linterMode: string) {
+  const evidence = (file: string) => readJson(safePath(run, path.join(run, "backend", file)));
+  const result = evidence("result.json"), gates = evidence("gates.json");
+  const final = Array.isArray(result.attempts) ? result.attempts.at(-1) : undefined;
+  const steps = Array.isArray(final?.steps) ? final.steps : [], review = steps.at(-1);
+  if (result.verdict !== "PASS" || !same(result, candidate.result) ||
+      result.taskId !== candidate.taskId || gates.taskId !== candidate.taskId ||
+      result.validationPolicy?.linterMode !== linterMode || !same(gates.validationPolicy, result.validationPolicy) ||
+      !Number.isSafeInteger(final?.attempt) || final.attempt < 0 || gates.attempt !== final.attempt ||
+      !Array.isArray(gates.gates) || !same(gates.gates, steps.slice(0, -1)))
+    throw new BridgeError("CANDIDATE_CHANGED", "候选最终验收记录与当前任务或门禁不一致");
+  const suffix = final.attempt ? `-repair-${final.attempt}` : "";
+  const required = ["smell", "build", "test", "linter"];
+  if (required.some((name) => !gates.gates.some((step: Json) => step.name === name + suffix)) ||
+      !gates.gates.every((step: Json) => step.status === "PASS" ||
+        (step.name === "linter" + suffix && linterMode === "skip" && step.status === "SKIPPED")) ||
+      review?.status !== "PASS" || !new RegExp(`^review-agent${suffix}(?:-retry-[1-9][0-9]*)?(?:-format)?$`).test(review.name))
+    throw new BridgeError("CANDIDATE_CHANGED", "候选缺少本轮门禁及独立评审通过的证据");
+  const reviewFile = review.name.replace(/^review-agent/, "review").replace(/-format$/, "") + ".json";
+  if (String(evidence(reviewFile).verdict).toUpperCase() !== "PASS")
+    throw new BridgeError("CANDIDATE_CHANGED", "候选独立评审结果已变化");
+}
+
 export async function validateApplied(
   ctx: BridgeContext,
   params: Json,
@@ -565,6 +667,36 @@ export async function validateApplied(
       "candidate.json",
     ),
     original = candidate.originalRoot;
+  const scanScope = candidateScanScope(ctx, candidate);
+  if (params.reuseIfIdentical === true) {
+    const location = { runs: ctx.config.runs!, projectRoot: ctx.root };
+    return withApplicationLock(location, async () => {
+      const started = now();
+      const transaction = await readTransaction(location, candidate as Candidate);
+      const paths: string[] = candidate.changes.map((item: Json) => item.relativePath).sort();
+      if (candidate.candidateId !== params.candidateId || transaction?.state !== "APPLIED" ||
+          !same(transaction.conflicts, []) || !same([...transaction.attempted].sort(), paths))
+        throw new BridgeError("INVALID_INPUT", "缺少此候选全部文件成功写入的事务证据");
+      const [, prepared] = loadRun(ctx, candidate.taskHandle, "prepared.json");
+      if (prepared.taskId !== candidate.taskId || prepared.originalRoot !== original ||
+          !same(prepared.baselineFiles, candidate.baselineFiles))
+        throw new BridgeError("CANDIDATE_CHANGED", "候选和准备阶段的基线不一致");
+      if (candidate.verdict !== "PASS" || !same(snapshot(original), candidate.afterFiles) ||
+          configurationDigest(ctx) !== candidate.configDigest)
+        throw new BridgeError("BASELINE_CHANGED", "已应用内容或工具配置与候选不一致");
+      verifyCandidateContents(oldRun, candidate);
+      const linterMode = ctx.config.linterMode ?? "required";
+      verifyCandidatePass(oldRun, candidate, linterMode);
+      const reason = "实际写入内容和工具配置已核验，复用同一候选的门禁及评审结果";
+      const result = finalResult(candidate.taskId, [{
+        name: "applied-content", status: "PASS", duration_seconds: round(now() - started), reason,
+      }]);
+      Object.assign(result, { validationMode: "REUSED_CANDIDATE", candidateId: candidate.candidateId,
+        candidateEvidenceFrom: oldRun, validationPolicy: { linterMode }, reason });
+      writeJson(path.join(run, "backend/result.json"), result);
+      return { result, runDirectory: run, scanScope };
+    });
+  }
   if (
     candidate.verdict !== "PASS" ||
     !same(snapshot(original), candidate.afterFiles) ||
@@ -576,18 +708,25 @@ export async function validateApplied(
     );
   const stage = path.join(run, "staging", path.basename(original));
   copyProject(original, stage);
-  const scanScope = candidateScanScope(ctx, candidate);
   const taskDir = path.join(run, "backend");
   copyArtifacts(
     path.join(oldRun, "backend"),
     taskDir,
     path.join(oldRun, "staging"),
     path.dirname(stage),
+    { root: stage, files: candidate.afterFiles },
   );
   const changes = readJson(path.join(oldRun, "backend/refactor-changes.json"));
   writeJson(path.join(taskDir, "refactor-changes.json"), changes);
-  const task = taskFromJson(readJson(path.join(taskDir, "task.json"))),
-    plan = pipelineConfig(ctx, taskDir),
+  const task = taskFromJson(readJson(path.join(taskDir, "task.json")));
+  let baseline: string | undefined;
+  if (task.smell_type === "code-clone") {
+    const [preparedRun, prepared] = loadRun(ctx, candidate.taskHandle, "prepared.json");
+    baseline = path.join(preparedRun, "baseline");
+    if (!same(prepared.baselineFiles, candidate.baselineFiles) || !same(snapshot(baseline), candidate.baselineFiles))
+      throw new BridgeError("CANDIDATE_CHANGED", "冻结工程基线已变化");
+  }
+  const plan = pipelineConfig(ctx, taskDir, "validate", baseline),
     started = now();
   const steps = await runAppliedGates(
     taskDir,
@@ -614,6 +753,7 @@ export async function validateApplied(
     reason: "复用完全相同源码、依赖和策略的候选 PASS 评审",
   });
   const result = finalResult(task.task_id, required);
+  result.validationMode = "FULL";
   result.validationPolicy = { linterMode: ctx.config.linterMode ?? "required" };
   result.reviewEvidenceFrom = oldRun;
   result.durationSeconds = round(now() - started);

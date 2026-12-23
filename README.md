@@ -1,6 +1,12 @@
 # ArkTS 代码异味重构与验证工具
 
-`deveco-plugin/` 包含 DevEco Studio 的 Java 插件，`opencode-plugin/` 包含 DevEco Code／OpenCode 的原生终端工作台。两者均通过 Node JSONL 桥接调用本仓库 TypeScript 后端。下文命令用于后端 CLI；TUI 的配置、`/arkts` 入口、候选 Diff、确认应用及回滚流程见 [TUI 使用说明](opencode-plugin/docs/usage-and-validation.md)。
+**安装 Skill（Windows）：** 下载发行 ZIP → 完整解压 → 双击根目录的 **install.bat** → 重启 DevEco Code，在业务工程中加载 arkts-smell-refactor。需要 PATH 中可用的 Node.js **20.19+**；缺失或版本过低时会提示并结束。已有安装会自动备份升级，保留工具设置。安装和运行使用批处理及包内 JavaScript，**无需 TypeScript、npm 或开发仓库**。详见 [安装向导](skills/arkts-smell-refactor/INSTALL.txt) 和 [Skill 使用说明](skill-adapter/README.md)。
+
+[Skill 对话方案（试验版）](skill-adapter/README.md) 由外层 DevEco Code 调度重构和返修子 Agent，共享后端提供编辑副本、验收、独立审查及应用/回滚。目标工程由当前目录或 --project 选择；流程首先预检，缺少 SDK、工具或审查模型配置时报告并终止。
+
+Skill 在每轮验收完成后回收构建缓存，外层在所有子任务停止且不再返修时执行 `finish --task <taskHandle>`，回收重复工程副本。保留一份完整基线、候选前后内容、未验收草稿、日志及应用/回滚事务；结束后的候选仍可查看、复验和应用。强制退出可能留下待清理材料；超时或残留运行状态不能确认进程停止时会保留并报告，详见 [任务收尾](skills/arkts-smell-refactor/references/cli.md#任务收尾与保留材料)。
+
+`deveco-plugin/` 包含 DevEco Studio 的 Java 插件，`opencode-plugin/` 包含 DevEco Code／OpenCode 的原生终端工作台。两者均通过 Node JSONL 桥接调用共享后端。以下命令用于源码开发及后端 CLI；TUI 的配置、`/arkts` 入口、候选 Diff、确认应用及回滚流程见 [TUI 使用说明](opencode-plugin/docs/usage-and-validation.md)。
 
 ## 1. 安装和启动
 
@@ -62,7 +68,7 @@ DevEco Code 测试版 `@deveco-test/deveco-code@0.1.0-TD.52`（以及正式版 0
 
 TD.52 自动生成的 `.homegraph/` 数据库、锁和日志作为运行缓存处理：不复制到隔离/验证副本，不参与生产变更比较，也不回写原仓库；这不放宽测试、构建配置等文件的修改边界。如果 Agent 内部命令报 `@deveco/deveco-cli-common` 缺失，切换到 Node.js ≥22 后执行 `npm install -g @deveco-test/deveco-code@0.1.0-TD.52 --include=optional` 补齐官方可选依赖。仅升级 Node 并不会自动修复先前的全局包安装。
 
-**HomeCheck 固定使用本仓库自带的 npm 包** `@arkts-refactor/homecheck-runtime@1.0.0`。制品保存在 `vendor/arkts-refactor-homecheck-runtime-1.0.0.tgz`，约 9 MB；安装后位于 `node_modules/@arkts-refactor/homecheck-runtime/`。其中包含 HomeCheck 0.9.9-rc.26、ArkAnalyzer 1.0.92、ArkTS 解析器、编译后的自定义规则、既有补丁、范围外告警过滤和全部运行依赖。
+**HomeCheck 固定使用本仓库自带的 npm 包** `@arkts-refactor/homecheck-runtime@1.1.0`。制品保存在 `vendor/arkts-refactor-homecheck-runtime-1.1.0.tgz`，安装后位于 `node_modules/@arkts-refactor/homecheck-runtime/`。其中包含 HomeCheck 0.9.9-rc.26、ArkAnalyzer 1.0.92、ArkTS 解析器、自定义规则、既有补丁、范围外告警过滤和全部运行依赖。完整规则提交和指纹可在包内 `runtime-manifest.json` 查到。
 
 命令行、DevEco Studio 桥接后端和 OpenCode 桥接后端均使用该包，不再查找工作区、当前目录或 PATH 中的 HomeCheck。旧的 `ARKTS_REFACTOR_HOMECHECK` 和插件 `homecheck` 路径设置不再参与选择，避免误用另一台电脑或旧版本的扫描器。
 
@@ -83,6 +89,8 @@ test_supplement/
 默认工作区优先级：命令行参数 → `ARKTS_REFACTOR_WORKSPACE` → 用户配置。用户配置保存在 Windows 的 `%APPDATA%/arkts-smell-refactor/config.json`，或 macOS/Linux 的 `$XDG_CONFIG_HOME/arkts-smell-refactor/config.json`（未设置时为 `~/.config/...`）。可沿用原来保存的工作区设置。
 
 Instrument Test 需要可用设备/模拟器及工程要求的签名配置。工具不会因为只编译成功、设备未连接、报告为空或复用了旧报告而判测试通过。
+
+在仅连接一台本地 HarmonyOS 模拟器时，可在启动 DevEco Code 或批跑脚本前设置 `$env:ARKTS_EMULATOR_UNSIGNED = '1'`，启用无签名设备测试。普通真机测试仍需工程签名。该模式只修改验证副本，启动实际测试前再次核对 HDC 目标，并要求本轮安装、用例和设备完成证据。当前仅支持经过验证的 Hvigor OHOS 插件 6.22.2 实现，按覆盖任务文件摘要识别，允许 SDK 安装在任意位置。其他实现应使用签名模式。用 `$env:ARKTS_EMULATOR_UNSIGNED = '0'` 恢复默认行为。
 
 ## 3. 输入格式
 
@@ -240,7 +248,66 @@ npm run cli -- run --task-dir "runs/prepared/feature-envy-0001-getTotalCash" --c
 
 自动替换的占位符：`{task_dir}`、`{task_file}`、`{risk_file}`、`{prompt_file}`、`{review_prompt_file}`、`{repair_prompt_file}`、`{project_root}`、`{workspace_root}`、`{target_file}`、`{backend_root}`、`{harmony_root}`。`project_root` 是数据集源仓库根；`harmony_root` 是最近可构建的 Harmony 工程。占位符只替换路径，不执行命令。
 
-## 8. 本地实验批跑脚本
+## 8. 发行包里的 100 条一键验证
+
+完整解压 Skill ZIP，安装 Node.js 22 或更高版本，并配置 DevEco Code 和对应 SDK。将三个源码仓库放在同一个父目录，使用 `-Workspace` 指定该目录，也可填写清单的 `workspaceRoot`。发行包默认使用同目录的 `batch-100.json`。可用 `-Dataset` 指定其他清单，`-SkillDirectory` 指定已安装的同版本 Skill。
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+.\run_batch_100.ps1 -ListOnly
+.\run_batch_100.ps1 -Workspace D:/source-repositories -Jobs 3 -PreflightOnly
+.\run_batch_100.ps1 -Workspace D:/source-repositories -Jobs 3 -ShowTrace
+.\run_batch_100.ps1 -Workspace D:/source-repositories -Jobs 2 -NativeUI
+.\run_batch_100.ps1 -Workspace D:/source-repositories -Jobs 2 -NativeUI -SkipPreflight
+```
+
+批跑默认依次核对所有样例的原始源码片段、编译所有原工程的当前产品、运行所有样例的重构前测试。第一步用固定的行正则和片段摘要核对数据集标注，代码克隆核对两端，跳过检测器。三阶段全部通过后，每条样例才启动一个 `deveco run` 会话。Skill 核对同一份源码和标注后导入目标，随后执行子 Agent 编辑、重构后异味检测、独立验收和应用回滚。源文件、测试、资源和配置的摘要在预检后及应用回滚时核验。即使尚未配置模型凭据也可用 `-PreflightOnly` 执行预检。
+
+随包提供的固定源码片段与评测快照对应。自定义清单可以在每条样例中提供 `sourceFragments` 数组，先列主片段，再按标注顺序列克隆对端。每个对象须给出从 1 开始且含两端的 `start`、`end`，范围内的 `anchorLine` 及该行原文 `anchor`，以及以 LF 拼接范围内各行后按 UTF-8 计算的 SHA-256 `digest`。核对时忽略文件开头的 UTF-8 BOM 和 CRLF 与 LF 的差异。
+
+批跑沿用数据集的计分函数。每条任务返回 READY 后开始计时，最终回滚核验结束。工作流给出按已用时间及历轮验收耗时计算的编辑建议预算，时间不足时优先处理已定位的阻断项。该提示不修改标准时限、宿主超时、验收项目或返修次数。
+
+设备测试会检查本地原生库与设备 ABI，记录到 `test-abi.json`。已有多个独立 HDC 服务时，可在批跑进程中设置 `ARKTS_TEST_HDC_PORTS`（以逗号分隔的本地服务端口）。每个服务只能连接一台可用于测试的设备。优先使用当前服务，再按配置顺序查找匹配的服务，无签名模式仍只接受已验证的模拟器。没有匹配时保留实际安装结果，不删库、不跳过用例。设备应用崩溃时尝试从 FaultLogger 提取本轮新增、包名匹配的单份崩溃栈，保存到对应测试目录的 `application-crash.log`。诊断不可用时保留原失败结果。
+
+`-Jobs` 默认 1，配置后允许独立工程同时构建或运行 Skill。同一工程的样例串行使用它的事务和构建缓存，同一模拟器按排队顺序一次执行一项设备测试。默认开启无签名模拟器测试，要求 HDC 能识别唯一模拟器且 Hvigor 插件版本受无签名模式支持。要使用工程签名，传入 `-Signed`。`-StartOrdinal` 和 `-EndOrdinal` 选择含两端的区间，默认处理全部 100 条。清单提交和实际 Git HEAD 分别记录，源码以传入的工作区为准。
+
+免签批跑遇到 AAMS 连接占用或测试应用异常退出时，会检查唯一的本机测试模拟器。确认只剩原客户端已退出的 UiTest 守护进程后，持有设备锁重启模拟器，并重试该设备测试一次。Windows 使用原有启动参数重开占有 HDC 端口的 DevEco 模拟器进程。测试报告的 `deviceRecovery` 字段记录恢复结果及首次执行的回执，重试仍须提供实际通过的测试结果。
+
+对 `runtimeOS: "OpenHarmony"` 的工程，可传入 `-OpenHarmonySdk` 或在当前会话设置 `OHOS_BASE_SDK_HOME`，指向包含 API 版本目录的独立 OpenHarmony SDK 根位置。编译和重构前测试使用同一份工具链环境回执。
+
+Windows 上传入 `-ShowTrace` 会自动打开终端窗口，显示三步预检进度和本批 DevEco Code 会话的实时消息、Skill 和工具调用。显示按样本序号标记，可同时观察并发会话。终端为只读，关闭它后批跑会继续。
+
+Windows 上传入 `-NativeUI` 后，三道预检全部通过才启动 Skill 会话。每条活跃样本使用独立、带鉴权的本地 DevEco Code 服务，自动打开原生终端并附加到批跑正在驱动的同一会话。`-Jobs 2 -NativeUI` 在两个工程并行时打开两个窗口。批跑自动提交任务并推进，关闭终端后会话继续。样本结束时批跑通知对应终端正常退出，Windows Terminal 默认会自动关闭该窗口。命令行日志和同一服务端会话的工具记录保留在结果目录。
+
+无签名模式在批跑前和可能用到设备的会话启动前检查 HDC、模拟器身份、启动状态和 Shell 往返。检查独立于 `-SkipPreflight`。调度器会检查工程各模块，包含设备测试或无法确定依赖的本地任务也会等待设备。纯本地批次和签名模式无需此检查。批跑期间每 12 秒检查一次，共享一次恢复操作，设备测试持锁时不会重启模拟器。持续不可用时暂停派发，原因见批次目录中的 `device.jsonl`、`summary.json`。已开始的任务继续按原时限和完整验收计分。
+
+Windows 可将 `ARKTS_BATCH_EMULATOR_CONFIG` 设为受信任的专用测试实例 JSON 文件的绝对路径，启用自动启动和恢复。未设置时由操作者启动模拟器。示例配置如下。
+
+```json
+{
+  "executable": "D:/DevEco Studio/tools/emulator/Emulator.exe",
+  "name": "Test Phone",
+  "devices": "D:/test/devices",
+  "images": "D:/test/images",
+  "target": "127.0.0.1:5555"
+}
+```
+
+配置的实例由批跑独占。只有可执行文件、启动参数和实例日志均能核实时，才会关闭内核崩溃的实例或清理已退出虚拟机的残留进程。多设备或身份冲突会停止派发。可选的 `startupAffinity` 是按冷启动尝试顺序使用的 Windows 处理器亲和性掩码数组，仅在启动初期生效，随后恢复原值。一次恢复最多启动三次。人工暂停后不再调度恢复。
+
+`-SkipPreflight` 跳过整批的三道预检。每条样例启动时仍核对固定片段、导入唯一目标，并执行候选异味检测、编译、测试、应用验收和回滚核验。总进度窗口与 `summary.json` 均标明已跳过，适合已确认基线后的补跑。
+
+**仅在可信工程和隔离环境中批跑。** 批跑宿主和原生 general 编辑子任务默认允许全部工具和外部目录访问，可读写本机账户有权访问的其他工程和文件。已有的显式权限限制和 `DEVECO_PERMISSION` 优先。默认值只传给新启动的批跑进程，不写入用户配置。独立评审保持只读，候选提交仍须通过变更范围、业务测试和回滚核验。
+
+批跑使用显式配置了 API 密钥的模型时，每条样本使用独立的 DevEco 数据目录，避免继承其他样本的自动记忆。依靠已有登录状态的配置保留原数据目录。原生会话在编辑子任务完成、尚未提交时若遇到服务端标记为可重试的连接中断，最多在原会话续接一次。续接沿用工作区和原计时起点，保留 `host-before-resume.jsonl` 和完整的服务端事件。重复断连仍算阻塞，只有确认进程退出并核验回滚后才继续。批量免签验收最多等待 45 秒让唯一的模拟器完成启动，发现多设备、实体设备或设备切换时拒绝执行。
+
+批跑中，候选通过正式构建后若冻结的本地测试发生断言失败，框架可先在独立副本中恢复原始源码，以相同工具链、参数和选测范围直接编译运行该套件。仅当原始套件通过且所有失败用例都在新报告中唯一匹配并通过时，才确认本次改动引入了失败。候选仍然失败。证据不足时回退到完整基线构建和测试。设备测试、测试源码编译失败和运行异常仍走完整对照。
+
+每条样例在 DevEco 启动、标注导入与工作区准备完成后开始重构计时。模型编辑、返修、编译、测试、评审、应用与回滚核验均计入 `refactorDurationMs`。长方法和同类或同方法内的代码克隆限时 7 分钟，其余限时 15 分钟。`withinLimit` 要求在限时内通过完整验收并核验回滚。工作区就绪前失败时，重构耗时为 `null`。`-TimeoutSeconds` 单独控制准备阶段和工作区就绪后的会话超时保护。
+
+`preflight.json` 记录已执行的逐条三阶段结果及证据文件。任一阶段失败会停止在该阶段。Skill 阶段的逐条结果在 `summary.json`，可通过 `-OutputDirectory` 选择父目录。独立批跑实例使用同一机器的批测锁。异常中断时，在确认相应 Agent、构建和设备进程退出后执行 `.\run_batch_100.ps1 -Recover`。退出码 0 表示所选操作通过，3 表示范围未通过或有未完成项，2 表示启动或恢复错误。
+
+### 开发机上的四个专项实验脚本
 
 以下四个 Windows PowerShell 入口与快照恢复脚本随仓库分发，适合按异味或数据集序号复测。请先执行 `npm install` 和 `npm run build`。下例在每条结束时恢复原有源码和生产资源、移除该条新增的源码和生产资源。请使用批测专用样例目录，运行期间保持该目录无其他编辑。
 
@@ -277,6 +344,7 @@ npm run cli -- run --task-dir "runs/prepared/feature-envy-0001-getTotalCash" --c
 ```text
 src/
 ├─ cli.ts / automatic.ts           命令行、配置、粘贴输入和批量调度
+├─ skill.ts / client/              Skill 分步命令及与 TUI 共用的桥接、Diff、应用和回滚
 ├─ models.ts / dataset.ts          任务类型和数据集解析
 ├─ risk.ts / analysis/             通用风险与六类专项分析（含 literals、long_method、detector_rules）
 ├─ prompts.ts / linter_profile.ts  提示词和项目规则摘要（含 ruleSet 继承与生成检查）

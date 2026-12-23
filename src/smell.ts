@@ -4,6 +4,7 @@ import type { Json, RefactorTask } from "./models.js";
 import { taskFromJson, targetPath } from "./models.js";
 import {
   isFile,
+  isTest,
   readJson,
   readText,
   relative,
@@ -17,6 +18,7 @@ import { runCommand } from "./process.js";
 import { detectorSdkPaths } from "./homecheck_runtime.js";
 import { changedCurrentLines } from "./workspace.js";
 import { ownerAtLine, symbolRegion } from "./analysis/source.js";
+import { cloneComparisonEvidence } from "./analysis/clone_comparison.js";
 export const reportedSymbol = (message: string) =>
   /(?:Method|Function)\s+['"]([^'"]+)['"]/.exec(message)?.[1] ?? null;
 export const symbolMatches = (reported: string | null, target: string | null) =>
@@ -196,6 +198,39 @@ function cloneLocations(message: string, leftFile: string): CloneLocation[] {
     return { file: i ? slash(match[1]) : leftFile, member: match[2]?.trim(),
       start: Number(match[3]), end: Number(match[4]) };
   });
+}
+
+/** Compact, current checkout evidence for residual clone repair. */
+export function residualCloneEvidence(task: RefactorTask, findings: Json[]): Json[] {
+  if (task.smell_type !== "code-clone") return [];
+  const root = path.resolve(task.project_root), sources = new Map<string, string>();
+  const pairs = [], seen = new Set<string>();
+  let remaining = 16_000;
+  for (const row of findings.slice(0, 8)) {
+    if (row.rule !== task.rule || typeof row.filePath !== "string" || typeof row.message !== "string") continue;
+    try {
+      const inputs = cloneLocations(row.message, row.filePath).map(location => {
+        const file = path.resolve(root, location.file);
+        if (!within(file, root) || isTest(file) || !isFile(file) || !within(fs.realpathSync(file), fs.realpathSync(root)) ||
+            fs.statSync(file).size > 512_000 || !(location.start > 0 && location.end >= location.start))
+          throw new Error("Clone location is unavailable");
+        if (!sources.has(file)) sources.set(file, readText(file));
+        return { filePath: relative(file, root), source: sources.get(file)!, resolved: true,
+          startLine: location.start, endLine: location.end };
+      });
+      const key = JSON.stringify(inputs.map(i => [i.filePath, i.startLine, i.endLine]).sort());
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const evidence = cloneComparisonEvidence(inputs);
+      if (evidence.contexts.every((entry: Json) => !entry.inline)) continue;
+      const length = evidence.contexts.reduce((total: number, context: Json) => total + (context.source?.length ?? 0), 0);
+      if (length > remaining) continue;
+      remaining -= length;
+      pairs.push(evidence);
+      if (pairs.length === 3) break;
+    } catch { /* Keep the original diagnostic even when its exact source cannot be attached. */ }
+  }
+  return pairs;
 }
 
 function matchClonePair(group: CloneLocation[], pair: CloneLocation[]): "matched" | "uncertain" | "other" {

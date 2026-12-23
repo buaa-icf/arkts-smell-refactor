@@ -1,6 +1,6 @@
 # 内置 HomeCheck npm 包维护
 
-普通用户只需要在 refactor 根目录执行 `npm ci`、`npm run build`。本目录不是另一套需要用户配置的 HomeCheck 仓库；发布制品为 `vendor/arkts-refactor-homecheck-runtime-1.0.0.tgz`，需要随 Git 提交，不能只提交 `node_modules`。
+普通用户只需要在 refactor 根目录执行 `npm ci`、`npm run build`。发布制品由根目录 `package.json` 指向 `vendor/` 下的 tgz，随 Git 分发。
 
 本包固定 HomeCheck 0.9.9-rc.26、ArkAnalyzer 1.0.92、ohos-typescript 4.9.5-r4、graceful-fs 4.2.11，并以 npm bundledDependencies 带入完整运行依赖。既有 HomeCheck/ArkAnalyzer 补丁以已应用的 JS 和补丁文件一起保存；自定义规则从 `lib/` 构建结果冻结。包不包含 CLOC、测试数据集、SDK、本机项目配置、签名或账号资料，不启用 C++ 原生分析器。
 

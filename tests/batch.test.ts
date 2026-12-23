@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { BATCH_INPUT_FILE, loadBatch } from "../src/batch.js";
+import { datasetRecords } from "../src/dataset.js";
 import { runTasks } from "../src/automatic.js";
 import { signingSource, withBatchWorkspace } from "../src/batch_workspace.js";
 import { targetPath } from "../src/models.js";
@@ -55,9 +56,7 @@ test("回滚批次隔离每条的改写和新增文件，异常退出也保留�
 
 function batchFixture(root: string) {
   const workspace = path.join(root, "workspace");
-  for (const record of readJson(BATCH_INPUT_FILE) as unknown as {
-    filePath: string;
-  }[])
+  for (const record of datasetRecords(readJson(BATCH_INPUT_FILE)))
     writeText(
       path.join(workspace, record.filePath),
       "export class Page { work() { return 1; } }",

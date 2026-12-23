@@ -2,12 +2,60 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { buildTestPlan, freezeTestPlan, isSdkTemplateTest } from "../src/test_plan.js";
 import {
+  acquireBatchDevice,
   resultEvidence,
   runTestPlan,
   testToolBlocker,
 } from "../src/test_execution.js";
+
+test("单台设备先服务已等待的任务，再服务后来进入队列的任务", { timeout: 10_000 }, async (t) => {
+  const root = fixture(t), lock = path.join(root, "device.lock");
+  const original = await acquireBatchDevice(lock, root);
+  const order: string[] = [];
+  const first = acquireBatchDevice(lock, root).then(release => { order.push("first"); return release; });
+  await delay(10);
+  const second = acquireBatchDevice(lock, root).then(release => { order.push("second"); return release; });
+  original();
+  const releaseFirst = await first;
+  assert.deepEqual(order, ["first"]);
+  releaseFirst();
+  const releaseSecond = await second;
+  assert.deepEqual(order, ["first", "second"]);
+  releaseSecond();
+  assert.deepEqual(fs.readdirSync(lock + ".queue"), []);
+});
+
+test("Windows 设备锁交接短暂拒绝访问时保留排队位置并重试", {
+  skip: process.platform !== "win32", timeout: 10_000,
+}, async (t) => {
+  const root = fixture(t), lock = path.join(root, "device.lock");
+  const original = await acquireBatchDevice(lock, root);
+  const open = fs.openSync;
+  const order: string[] = [];
+  let rejected = 0, handedOff = false;
+  t.mock.method(fs, "openSync", (file: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+    if (file === lock && flags === "wx" && handedOff && rejected < 2) {
+      const code = rejected++ === 0 ? "EPERM" : "EACCES";
+      throw Object.assign(new Error("lock handoff"), { code });
+    }
+    return open(file, flags, mode);
+  });
+  const first = acquireBatchDevice(lock, root).then(release => { order.push("first"); return release; });
+  await delay(10);
+  const second = acquireBatchDevice(lock, root).then(release => { order.push("second"); return release; });
+  original();
+  handedOff = true;
+  const releaseFirst = await first;
+  assert.equal(rejected, 2);
+  assert.deepEqual(order, ["first"]);
+  releaseFirst();
+  (await second)();
+  assert.deepEqual(order, ["first", "second"]);
+  assert.deepEqual(fs.readdirSync(lock + ".queue"), []);
+});
 
 test("HDC 需要 connect-key 时独立标记设备选择阻塞", () => {
   assert.equal(testToolBlocker("[Fail]ExecuteCommand need connect-key")?.classification,
@@ -369,6 +417,20 @@ for (const [name, text, expected] of [
     writeText(file, text);
     assert.equal(resultEvidence(file, ["PageTest"]).status, expected);
   });
+test("宿主 ID 后无冒号时只在全部用例停于 beforeAll 才阻塞", t => {
+  const file = path.join(fixture(t), "result.txt");
+  const missing = "HomeVisitUiTest_host not launched: unable to find id scenario_bar";
+  for (const setupOnly of [true, false]) {
+    writeText(file, [
+      "class=HomeVisit", "test=mount", missing + ", error in beforeAll function", "result=Error",
+      "test=open", missing + (setupOnly ? ", error in beforeAll function" : ""), "result=Error",
+      "Tests run: 2, Failure: 0, Error: 2, Pass: 0",
+    ].join("\n"));
+    const evidence = resultEvidence(file, ["HomeVisit"]);
+    assert.equal(evidence.status, setupOnly ? "BLOCKED" : "FAIL");
+    assert.equal(evidence.classification, setupOnly ? "TEST_HOST_UNAVAILABLE" : undefined);
+  }
+});
 test("期望的 suite 未执行不能 PASS", (t) => {
   const file = path.join(fixture(t), "result.txt");
   writeText(file, success("OtherTest"));
@@ -441,3 +503,87 @@ test("Local Test 要求新报告，证据存入本轮独立目录", async (t) =>
   );
   assert.equal(results.status, "PASS");
 });
+
+for (const mode of ["orphan", "reported", "overlap", "partial", "repeated", "restart-error", "active", "assertion"] as const) {
+  test(`UiTest 只在确认孤儿进程后恢复并重试（${mode}）`, async t => {
+    const root = fixture(t), p = makeProject(root);
+    suite(p.source, "instrument");
+    const lock = path.join(root, "device.lock");
+    const recoveryMarker = path.join(root, "restarted");
+    const hdcScript = path.join(root, "hdc.cjs");
+    const hdc = path.join(root, process.platform === "win32" ? "hdc.cmd" : "hdc");
+    writeText(hdc, process.platform === "win32" ? `@"${process.execPath}" "${hdcScript}" %*`
+      : `#!/bin/sh\nexec '${process.execPath}' '${hdcScript}' "$@"`);
+    if (process.platform !== "win32") fs.chmodSync(hdc, 0o755);
+    const processTable = [
+      "PID PPID ARGS", "1 0 init", "20085 1 /system/bin/uitest start-daemon com.fixture.app@20013@20020061@1",
+      ...(mode === "active" ? ["20013 729 com.fixture.app"] : []),
+    ].join("\n");
+    writeText(hdcScript, `
+      const args = process.argv.slice(2);
+      if (args.join(' ') === 'list targets') console.log('127.0.0.1:5555');
+      else if (args.slice(-2).join(' ') === 'get const.product.name') console.log('emulator');
+      else if (args.includes('ps -A -o PID,PPID,ARGS')) console.log(${JSON.stringify(processTable)});
+      else process.exit(4);
+    `);
+    const artifacts = path.join(p.source, "feature/.test/default/intermediates/ohosTest/coverage_data");
+    const script = path.join(root, "hvigor.cjs");
+    const assertion = "class=PageTest\ntest=case1\nexpected 2 but got 1\nresult=Failure\nTests run: 1, Failure: 1, Error: 0, Pass: 0\n";
+    const overlap = "class=PageTest\ntest=a\nError in a, execute timeout 5000ms\nresult=Error\ntest=b\nError in b, uitest-api dose not allow calling concurrently, current processing:Driver.click, incoming: On.text, error in beforeEach function\nresult=Error\nTests run: 2, Failure: 0, Error: 2, Pass: 0\n";
+    const reported = "class=PageTest\ntest=case1\nCan not connect to AAMS, RET_ERR_CONNECTION_EXIST\nresult=Error\nTests run: 1, Failure: 0, Error: 1, Pass: 0\n";
+    writeText(script, `
+      const fs = require('node:fs');
+      const dir = ${JSON.stringify(artifacts)};
+      fs.mkdirSync(dir, { recursive: true });
+      const recovered = fs.existsSync(${JSON.stringify(recoveryMarker)});
+      if (recovered && !fs.existsSync(${JSON.stringify(lock)})) process.exit(99);
+      const passed = recovered && ${mode !== "repeated"};
+      const report = passed ? ${JSON.stringify(mode === "overlap" ? "class=PageTest\ntest=a\nresult=Success\ntest=b\nresult=Success\nTests run: 2, Failure: 0, Error: 0, Pass: 2\n" : success())} : ${JSON.stringify(mode === "assertion" ? assertion : mode === "reported" ? reported : mode === "overlap" || mode === "partial" ? overlap : "")};
+      if (report) fs.writeFileSync(dir + '/test_result.txt', report);
+      fs.writeFileSync(dir + '/coverage.log', report
+        ? 'OHOS_REPORT_RESULT: done\\nTestFinished-ResultCode: 0'
+        : 'TestFinished-ResultCode: -1\\nTestFinished-ResultMsg: App died');
+    `);
+    let calls = 0;
+    const code = await runTestPlan(p.taskDir, p.source, buildTestPlan(p.taskDir, p.source),
+      [process.execPath, script], process.env, undefined,
+      { ...process.env, ARKTS_UNSIGNED_HDC: hdc, ARKTS_BATCH_DEVICE_LOCK: lock },
+      async () => {
+        assert.equal(fs.existsSync(lock), true);
+        calls++;
+        if (mode === "restart-error") throw new Error("fixture restart failure");
+        writeText(recoveryMarker, "restarted");
+      });
+    assert.equal(fs.existsSync(lock), false);
+    if (mode === "restart-error") {
+      assert.equal(calls, 1);
+      assert.equal(code, 3);
+      const receipt = readJson(path.join(p.taskDir, "test-results.json")).jobs[0];
+      const first = readJson(receipt.deviceRecovery.firstAttempt);
+      assert.equal(receipt.classification, "TEST_UITEST_RECOVERY_FAILED");
+      assert.equal(first.reason, "missing fresh test_result.txt");
+      return;
+    }
+    if (mode === "partial") {
+      assert.equal(calls, 1);
+      assert.equal(code, 3);
+      assert.equal(readJson(path.join(p.taskDir, "test-results.json")).jobs[0].classification, "TEST_UITEST_REPLAY_MISMATCH");
+      return;
+    }
+    if (mode === "orphan" || mode === "reported" || mode === "overlap" || mode === "repeated") {
+      assert.equal(calls, 1);
+      assert.equal(code, mode === "repeated" ? 3 : 0);
+      const receipt = readJson(path.join(p.taskDir, "test-results.json")).jobs[0];
+      const first = readJson(receipt.deviceRecovery.firstAttempt);
+      assert.equal(first.status, mode === "overlap" ? "FAIL" : "BLOCKED");
+      if (mode === "overlap") assert.equal(first.classification, "TEST_UITEST_OPERATION_OVERLAP");
+      else if (mode === "reported") assert.equal(first.classification, "TEST_UITEST_CONNECTION_BUSY");
+      else assert.match(fs.readFileSync(first.artifacts["coverage.log"], "utf8"), /App died/);
+      assert.equal(receipt.status, mode === "repeated" ? "BLOCKED" : "PASS");
+      assert.notEqual(first.progressFile, receipt.progressFile);
+    } else {
+      assert.equal(calls, 0);
+      assert.equal(code, mode === "active" ? 3 : 1);
+    }
+  });
+}

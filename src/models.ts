@@ -56,6 +56,7 @@ export interface Config {
   repairAgent?: CommandSpec | null;
   reviewAgent?: CommandSpec | null;
   reviewFormatAgent?: CommandSpec | null;
+  overlapReview?: boolean;
   agentPolicy?: Json;
   gates?: Record<string, CommandSpec>;
 }

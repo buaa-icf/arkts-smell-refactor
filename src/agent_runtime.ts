@@ -8,6 +8,7 @@ export const POLICY_VERSION = "2026-11-06-cross-host-clone-evidence";
 export const DISABLED_AGENT_TOOLS = ["webfetch", "websearch", "skill"];
 export const INTERNAL_VALIDATION_TOOLS = ["build_project", "arkts_check"];
 export const MAX_INTERNAL_VALIDATION_ATTEMPTS = 2;
+const REVIEW_AGENT = "arkts-review";
 export function internalValidationAllowed(role = "refactor", formatOnly = false): boolean {
   return !formatOnly && ["refactor", "repair"].includes(role);
 }
@@ -52,6 +53,16 @@ export function agentEnvironment(
   restrict(config);
   const agents = object(config.agent ?? {}, "agent");
   for (const settings of Object.values(agents)) if (settings && typeof settings === "object" && !Array.isArray(settings)) restrict(settings);
+  if (options.role === "review" && !options.formatOnly) {
+    const review = object(agents[REVIEW_AGENT] ?? {}, REVIEW_AGENT);
+    const read = config.permission.read ?? config.permission["*"] ?? "allow";
+    config.agent = { ...agents, [REVIEW_AGENT]: {
+      ...review, mode: "primary", description: "Independently review an ArkTS candidate using frozen evidence.",
+      prompt: "你是独立的 ArkTS 重构评审。依据输入中的风险和证据核对等价性；漏项只定向读取工作目录内的平台材料。按要求输出一份简洁的结论 JSON，不重复叙述分析过程。",
+      permission: { "*": "deny", read, external_directory: "deny" },
+      tools: { "*": false, read: true },
+    } };
+  }
   if (options.formatOnly) config.agent = { ...agents, "arkts-review-format": {
     description: "Serialize the completed review only; no tools or new review.", mode: "primary",
     permission: { "*": "deny" }, tools: { "*": false },
@@ -68,6 +79,7 @@ export async function runAgent(
   if (model) command.push("-m", model);
   if (options.variant) command.push("--variant", options.variant);
   if (options.formatOnly) command.push("--agent", "arkts-review-format");
+  else if (options.role === "review") command.push("--agent", REVIEW_AGENT);
   command.push(options.role.startsWith("review") ? "严格执行输入中的只读评审任务，只输出要求的 JSON。" :
     "严格执行附件中的 ArkTS 重构任务，直接修改工作区内的生产代码。" + FINAL_CHECK_INSTRUCTION);
   if (!options.promptViaStdin) command.push("-f", path.resolve(promptFile));

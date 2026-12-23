@@ -2,8 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
+import { diffArrays } from "diff";
 import type { Json } from "../models.js";
 import { taskFromJson, targetPath } from "../models.js";
+import { isCloneRange } from "../analysis/clone_ranges.js";
 import { relatedTargets, parseSymbol } from "../dataset.js";
 import {
   copyFile,
@@ -25,7 +27,7 @@ import {
   smellScanFiles,
   symbolMatches,
 } from "../smell.js";
-import { ownerAtLine } from "../analysis/source.js";
+import { ownerAtLine, symbolRegion } from "../analysis/source.js";
 import {
   BridgeContext,
   BridgeError,
@@ -61,8 +63,11 @@ export function normalizeIssues(records: unknown, root: string): Json[] {
         typeof message.rule !== "string"
       )
         throw new BridgeError("INVALID_INPUT", "message/rule 必须为字符串");
-      const start = message.rangeStart ?? message.line ?? 1,
-        end = message.rangeEnd ?? start;
+      const clone = message.rule === "@extrulesproject/code-clone-fragment-check"
+        ? /^Code Clone Type-\d+.*?:(\d+)-(\d+)\s+is similar to\s/i.exec(message.message)
+        : null;
+      const start = message.rangeStart ?? (clone ? Number(clone[1]) : message.line ?? 1),
+        end = message.rangeEnd ?? (clone ? Number(clone[2]) : start);
       if (
         !Number.isInteger(start) ||
         !Number.isInteger(end) ||
@@ -93,7 +98,7 @@ export function normalizeIssues(records: unknown, root: string): Json[] {
         endLine: end,
         relatedTargets: related,
         sourceSha256: hash(file),
-        rawMessage: message,
+        rawMessage: clone ? { ...message, rangeStart: start, rangeEnd: end } : message,
         commitHash: String(record.commitHash ?? ""),
         supported:
           message.rule in RULES &&
@@ -215,6 +220,7 @@ export async function scan(
 ): Promise<Json> {
   const root = ctx.root,
     scope = safePath(root, path.resolve(params.scopePath || root));
+  const allowFilteredFiles = !params.files?.length && !isFile(scope);
   let files: string[] = params.files?.length
     ? params.files.map((p: string) => fileInProject(root, p))
     : isFile(scope)
@@ -256,6 +262,7 @@ export async function scan(
       projectPath: root + path.sep,
       repos: [`${path.basename(root)}=${root}`],
       checkFiles: files.map((p) => relative(p, root)),
+      allowFilteredFiles,
       datasetDir: "",
       ohosSdkPath: path.join(sdk, "openharmony/ets"),
       hmsSdkPath: path.join(sdk, "hms/ets"),
@@ -334,7 +341,12 @@ export async function scan(
     !text.includes("[Main] Checking completed.")
   )
     throw scanFailure(ctx, run, "HomeCheck 未完成检测或规则执行出错");
-  if (actual !== files.length)
+  const scanned = summary.scannedFiles;
+  const requested = new Set(files);
+  if (!Array.isArray(scanned) || actual !== scanned.length ||
+      new Set(scanned).size !== scanned.length ||
+      !scanned.every((file: string) => requested.has(file)) ||
+      (!allowFilteredFiles && scanned.length !== files.length))
     throw scanFailure(
       ctx,
       run,
@@ -346,15 +358,22 @@ export async function scan(
       "ARTIFACT_UNAVAILABLE",
       "本轮未生成 issuesReport.json",
     );
+  const scannedSet = new Set(scanned);
   const issues = normalizeIssues(readJson(report), root).filter((i) =>
-    files.includes(i.absolutePath),
+    scannedSet.has(i.absolutePath),
   );
-  return { issues, runDirectory: run, reportPath: report, ...scopeInfo };
+  const detector = readJson(path.join(homecheck, "runtime-manifest.json"));
+  return { issues, runDirectory: run, reportPath: report, ...scopeInfo,
+    scannedFiles: scanned, fileCount: scanned.length, excludedFiles: summary.excludedFiles,
+    detector: { version: detector.runtimeVersion, sourceCommit: detector.sourceCommit,
+      rulesSha256: detector.rulesSha256 },
+  };
 }
 export async function smellCandidateGate(
   ctx: BridgeContext,
   taskDir: string,
   source: string,
+  baseline?: string,
 ): Promise<number> {
   const output = path.join(taskDir, "smell-after.json");
   fs.rmSync(output, { force: true });
@@ -382,8 +401,11 @@ export async function smellCandidateGate(
       risk = isFile(riskFile) ? readJson(riskFile) : {},
       text = readText(target),
       remaining: Json[] = [];
+    const retained = baseline && task.smell_type === "code-clone"
+      ? await unchangedCloneNeighbors(ctx, task, source, baseline, files, response.issues, run)
+      : new Set<Json>();
     for (const issue of response.issues) {
-      if (issue.rule !== task.rule) continue;
+      if (issue.rule !== task.rule || retained.has(issue)) continue;
       const file = issue.absolutePath,
         m = issue.rawMessage,
         line = m.line ?? m.rangeStart ?? 1,
@@ -414,6 +436,11 @@ export async function smellCandidateGate(
       reportPath: response.reportPath,
       scannedFiles: response.scannedFiles,
       remaining: remaining.length,
+      unchangedMembers: [...retained].filter(issue => issue.memberProof).map(issue => issue.memberProof),
+      ...(retained.size ? {
+        unchangedBaselineClones: retained.size,
+        baselineReportPath: path.join(run, "baseline", "scan", "issuesReport.json"),
+      } : {}),
     });
     if (remaining.length) {
       console.error(`目标或变更方法仍有异味：${remaining.length} 条`);
@@ -425,4 +452,110 @@ export async function smellCandidateGate(
     console.error("SMELL_GATE_BLOCKED: 候选副本检测未完成：" + String(e));
     return 3;
   }
+}
+
+// An overlapping window may be absent from the baseline scanner report.
+export function intactCloneMember(before: string, after: string, symbol: string,
+  oldStart: number, newStart: number, length: number): boolean {
+  if (!/^[\w$]+\.[\w$]+$/.test(symbol) || length < 1) return false;
+  const a = symbolRegion(before, symbol), b = symbolRegion(after, symbol);
+  const offset = oldStart - a.startLine;
+  if (!a.located || !b.located || !a.text || a.text !== b.text || offset < 0 ||
+      newStart - b.startLine !== offset || offset + length > a.text.split("\n").length) return false;
+  const fragment = a.text.split("\n").slice(offset, offset + length).join("\n");
+  return !!fragment.trim() && [before, after].every(text =>
+    text.indexOf(fragment) !== -1 && text.indexOf(fragment) === text.lastIndexOf(fragment));
+}
+
+/** Never exempt a target overlap or a changed line. */
+async function unchangedCloneNeighbors(
+  ctx: BridgeContext, task: ReturnType<typeof taskFromJson>, source: string, baseline: string,
+  files: string[], issues: Json[], run: string,
+): Promise<Set<Json>> {
+  const targets = [
+    { filePath: relative(targetPath(task), source), startLine: task.target.range.start_line, endLine: task.target.range.end_line },
+    ...task.target.related_targets.map(row => ({
+      filePath: relative(path.resolve(task.workspace_root, row.filePath), source),
+      startLine: row.range?.startLine, endLine: row.range?.endLine,
+    })),
+  ];
+  const retained = new Set<Json>();
+  if (targets.length < 2 || targets.some(row => !isCloneRange(row)))
+    return retained;
+  const baselineFiles = new Map<string, string>();
+  for (const file of files) {
+    const previous = safePath(baseline, path.join(baseline, relative(file, source)));
+    if (isFile(previous)) baselineFiles.set(file, previous);
+  }
+  type UnchangedBlock = { before: number; after: number; length: number };
+  const blocksByFile = new Map<string, UnchangedBlock[]>();
+  const originalRange = (file: string, startLine: number, endLine: number) => {
+    const previous = baselineFiles.get(file);
+    if (!previous || !Number.isSafeInteger(startLine) || !Number.isSafeInteger(endLine) ||
+        startLine < 1 || endLine < startLine) return;
+    let blocks = blocksByFile.get(file);
+    if (!blocks) {
+      blocks = [];
+      let before = 1, after = 1;
+      const lines = (name: string) => readText(name).split(/\r?\n/);
+      for (const part of diffArrays(lines(previous), lines(file))) {
+        if (!part.added && !part.removed) blocks.push({ before, after, length: part.value.length });
+        if (!part.added) before += part.value.length;
+        if (!part.removed) after += part.value.length;
+      }
+      blocksByFile.set(file, blocks);
+    }
+    const block = blocks.find(row => startLine >= row.after && endLine < row.after + row.length);
+    if (!block) return;
+    const offset = block.before - block.after, filePath = relative(file, source);
+    const start = startLine + offset, end = endLine + offset;
+    if (targets.some(row => path.relative(row.filePath, filePath) === "" && start <= row.endLine! && row.startLine! <= end)) return;
+    return [filePath, start, end] as const;
+  };
+  const pairKey = (left: readonly unknown[], right: readonly unknown[]) =>
+    JSON.stringify([JSON.stringify(left), JSON.stringify(right)].sort());
+  const candidates = new Map<Json, string>();
+  for (const issue of issues) {
+    if (issue.rule !== task.rule || issue.relatedTargets?.length !== 1) continue;
+    const peer = issue.relatedTargets[0];
+    const left = originalRange(issue.absolutePath, issue.startLine, issue.endLine);
+    const right = originalRange(peer.filePath, peer.startLine, peer.endLine);
+    if (left && right) candidates.set(issue, pairKey(left, right));
+  }
+  if (!candidates.size) return retained;
+  try {
+    const previous = await scan(new BridgeContext(ctx.config, baseline, ctx.scanner, event => ctx.log(JSON.stringify(event) + "\n")),
+      { files: [...baselineFiles.values()], scopePath: baseline, rules: [task.rule] }, path.join(run, "baseline"));
+    const present = new Set<string>();
+    for (const issue of previous.issues) {
+      if (issue.rule !== task.rule || issue.relatedTargets?.length !== 1) continue;
+      const peer = issue.relatedTargets[0];
+      present.add(pairKey([issue.filePath, issue.startLine, issue.endLine],
+        [relative(peer.filePath, baseline), peer.startLine, peer.endLine]));
+    }
+    for (const [issue, key] of candidates) {
+      if (present.has(key)) { retained.add(issue); continue; }
+      const message = String(issue.rawMessage.message);
+      const names = [...message.matchAll(/>\s*([\w$]+\.[\w$]+)\(\):(\d+)-(\d+)/g)];
+      const peer = issue.relatedTargets[0];
+      if (names.length !== 2 || issue.absolutePath === peer.filePath) continue;
+      const proof = [issue, peer].map((side, i) => {
+        const file = i ? peer.filePath : issue.absolutePath;
+        const original = originalRange(file, side.startLine, side.endLine);
+        if (!original || Number(names[i][2]) !== side.startLine || Number(names[i][3]) !== side.endLine)
+          return;
+        const name = names[i][1];
+        if (intactCloneMember(readText(baselineFiles.get(file)!), readText(file), name,
+            original[1], side.startLine, side.endLine - side.startLine + 1))
+          return { original, name, start: side.startLine, end: side.endLine };
+      });
+      if (proof.every(Boolean)) {
+        issue.memberProof = proof;
+        retained.add(issue);
+      }
+    }
+  } catch (error) {
+    console.warn("SMELL_BASELINE_UNAVAILABLE: " + String(error));
+  }
+  return retained;
 }

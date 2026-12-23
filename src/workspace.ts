@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createPatch, diffLines } from "diff";
 import { preserveSourceFormat } from "./source_format.js";
+import { mask } from "./analysis/source.js";
 import type { Json } from "./models.js";
 import {
   copyFile,
@@ -32,6 +33,11 @@ const DISPOSABLE = new Set([
   "package-lock.json",
   "pnpm-lock.yaml",
 ]);
+// DevEco may spill long tool responses into the root of its edit copy.
+// Callers must still reject modifications to pre-existing files.
+export function isDevEcoToolOutput(name: string): boolean {
+  return name === ".deveco/.gitignore" || name.startsWith(".deveco/tool-output/");
+}
 export function productionKind(p: string): "source" | "resource" | null {
   const s = "/" + p.replaceAll("\\", "/").toLowerCase();
   if (isTest(p)) return null;
@@ -101,6 +107,7 @@ export function firstSource(base: string): string | null {
       path.join(base, "Index.ets"),
       path.join(base, "Index.ts"),
       path.join(base, "index.ets"),
+      path.join(base, "index.ts"),
     ].find(isFile) ?? null
   );
 }
@@ -143,6 +150,18 @@ export function resolveDependency(
   }
   return result && within(result, root) && !isTest(result) ? result : null;
 }
+function importedModules(text: string): string[] {
+  const declarations = mask(text, false), code = mask(text);
+  const bindings = String.raw`(?:type\s+)?(?:\{[^{}]*\}|\*\s*(?:as\s+[\w$]+)?|[\w$]+(?:\s*,\s*(?:\{[^{}]*\}|\*\s+as\s+[\w$]+))?)`;
+  const pattern = new RegExp(
+    String.raw`^[ \t]*(?:import\s+(?=['"])|(?:import|export)\s+${bindings}\s*from\s*)['"]([^'"\r\n]+)['"]`, "gm",
+  );
+  return [...declarations.matchAll(pattern)].filter(match => {
+    const offset = match.index + match[0].search(/\S/);
+    return code[offset] === "i" || code[offset] === "e";
+  }).map(match => match[1]);
+}
+
 export function prepareReviewMaterials(
   taskDir: string,
   source: string,
@@ -182,30 +201,35 @@ export function prepareReviewMaterials(
   const processed = new Set<string>(),
     changed = new Set(files.map((p) => path.resolve(p))),
     queue = [...files],
-    copied: string[] = [];
+    copied = new Set<string>();
   while (queue.length) {
     const file = queue.shift()!;
     if (processed.has(file) || !isFile(file)) continue;
     processed.add(file);
-    const text = readText(file);
-    for (const m of text.matchAll(
-      /^\s*(?:import|export)\s+(.+?)\s+from\s+['"]([^'"]+)['"]/gm,
-    )) {
-      const dep = resolveDependency(file, m[2], source);
+    for (const specifier of importedModules(readText(file))) {
+      const dep = resolveDependency(file, specifier, source);
       if (!dep) continue;
       queue.push(dep);
       if (!changed.has(dep)) {
         const r = relative(dep, source);
-        copyFile(dep, path.join(context, r));
-        copied.push(r);
+        if (!copied.has(r)) {
+          copyFile(dep, path.join(context, r));
+          copied.add(r);
+        }
       }
     }
   }
   writeJson(path.join(taskDir, "review-context.json"), {
-    productionDependencies: unique(copied),
+    productionDependencies: [...copied],
   });
 }
-export function syncProductionChanges(mirror: string, source: string): number {
+export function syncProductionChanges(
+  mirror: string,
+  source: string,
+  output: (text: string) => void = console.log,
+  error: (text: string) => void = console.error,
+  mirrorKind: "full" | "verified-overlay" = "full",
+): number {
   const taskDir = path.dirname(mirror),
     forbidden: string[] = [],
     discarded: string[] = [],
@@ -219,7 +243,7 @@ export function syncProductionChanges(mirror: string, source: string): number {
       throw new Error("变更文件越界");
     if (GENERATED.has(name) || (isFile(to) && hash(file) === hash(to)))
       continue;
-    if (DISPOSABLE.has(name)) {
+    if (DISPOSABLE.has(name) || (isDevEcoToolOutput(r) && !fs.existsSync(to))) {
       discarded.push(r);
       continue;
     }
@@ -228,15 +252,17 @@ export function syncProductionChanges(mirror: string, source: string): number {
     else allowed.push({ from: file, to, relative: r, kind });
   }
   // Missing files are not an authorized rename/deletion, including source files omitted by the agent.
-  for (const file of walk(source)) {
-    const r = relative(file, source);
-    if (
-      !isTest(r) &&
-      !GENERATED.has(path.basename(file).toLowerCase()) &&
-      !DISPOSABLE.has(path.basename(file).toLowerCase()) &&
-      !isFile(path.join(mirror, r))
-    )
-      forbidden.push(r + " (deleted)");
+  if (mirrorKind === "full") {
+    for (const file of walk(source)) {
+      const r = relative(file, source);
+      if (
+        !isTest(r) &&
+        !GENERATED.has(path.basename(file).toLowerCase()) &&
+        !DISPOSABLE.has(path.basename(file).toLowerCase()) &&
+        !isFile(path.join(mirror, r))
+      )
+        forbidden.push(r + " (deleted)");
+    }
   }
   writeJson(
     path.join(taskDir, `agent-change-attempt-${path.basename(mirror)}.json`),
@@ -252,13 +278,13 @@ export function syncProductionChanges(mirror: string, source: string): number {
     },
   );
   if (forbidden.length) {
-    console.error(
+    error(
       "Refactor Agent 尝试修改非生产代码或删除文件：" + forbidden.join(", "),
     );
     return 4;
   }
   if (!allowed.length) {
-    console.error("Refactor Agent 未产生允许的生产代码修改");
+    error("Refactor Agent 未产生允许的生产代码修改");
     return 5;
   }
   const manifest = path.join(taskDir, "refactor-changes.json"),
@@ -303,7 +329,7 @@ export function syncProductionChanges(mirror: string, source: string): number {
     rejectedFiles: [],
   });
   prepareReviewMaterials(taskDir, source, combined, unique([...(previous.changedProductionResources ?? []), ...allowed.filter(a => a.kind === "resource").map(a => a.relative)]));
-  console.log(
+  output(
     "已同步生产代码修改：" + allowed.map((a) => a.relative).join(", "),
   );
   return 0;

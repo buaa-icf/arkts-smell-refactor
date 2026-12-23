@@ -122,6 +122,44 @@ test("相同测试名及断言文字但栈帧位置不同，不能视为原始�
   assert.equal(verdict, "TEST_BASELINE_INCONCLUSIVE");
 });
 
+for (const scenario of ["proven", "wrong-case", "different-command", "failed", "device", "error", "unfrozen", "offline", "timeout"]) {
+  test("isolated local assertion replay: " + scenario, async t => {
+    const root = fixture(t), attempt = path.join(root, "test-attempts", "attempt");
+    const job = { module: "app", scope: "Suite", testFiles: ["case.ets"], task: "test",
+      kind: scenario === "device" ? "instrument" : "local", frozenBeforeRefactor: scenario !== "unfrozen" };
+    const command = ["hvigor", "test", "-p", "scope=Suite"];
+    const failedCases = [{ suite: "Suite", name: "example", details: "", result: scenario === "error" ? "Error" : "Failure" }];
+    writeJson(path.join(root, "test-results.json"), { plan: path.join(attempt, "plan.json"),
+      status: "FAIL", jobs: [{ ...job, command, status: "FAIL", failedCases }] });
+    const calls: string[] = [];
+    const code = await compareFailedTestJob(root, { jobs: [job] }, async (dir, original, quick) => {
+      calls.push(quick ? "local" : "full");
+      if (quick && scenario === "offline") throw new Error("offline");
+      const report = path.join(dir, "test_result.txt");
+      const name = quick && scenario === "wrong-case" ? "other" : "example";
+      const status = quick && scenario === "failed" ? "FAIL" : "PASS";
+      writeText(report, "class=Suite\ntest=" + name + "\nresult=Success\n");
+      writeJson(path.join(dir, "test-results.json"), { status, jobs: [{ ...original, status,
+        classification: scenario === "timeout" ? "TEST_PHASE_TIMEOUT" : undefined,
+        command: quick && scenario === "different-command" ? ["other"] : command,
+        artifacts: { "test_result.txt": report } }] });
+    }, s => s, true);
+    if (scenario === "timeout") {
+      assert.deepEqual(calls, ["local"]);
+      assert.equal(code, 3);
+      assert.equal(readJson(path.join(root, "test-results.json")).status, "BLOCKED");
+      return;
+    }
+    assert.equal(code, 1);
+    assert.deepEqual(calls, scenario === "proven" ? ["local"] :
+      ["device", "error", "unfrozen"].includes(scenario) ? ["full"] : ["local", "full"]);
+    const result = readJson(path.join(root, "test-results.json"));
+    assert.equal(result.status, "FAIL");
+    assert.equal(result.classification, "INTRODUCED_TEST_FAILURE");
+    assert.equal(result.jobs[0].baselineComparison.mode, scenario === "proven" ? "local-replay" : undefined);
+  });
+}
+
 test("基线准备错误和持久化文件均脱敏", async (t) => {
   const root = fixture(t),
     attempt = path.join(root, "test-attempts", "current");
@@ -162,6 +200,7 @@ test("基线准备错误和持久化文件均脱敏", async (t) => {
 
 for (const scenario of [
   "introduced-assertion",
+  "introduced-assertion-cleanup-blocked",
   "existing-assertion",
   "different-assertion",
   "existing-test-compile",
@@ -198,11 +237,27 @@ for (const scenario of [
       const dir = "feature/.test/default/intermediates/test/coverage_data";
       fs.mkdirSync(dir, {recursive:true});
       let result = ${JSON.stringify(failure)};
-      if (before && scenario === "introduced-assertion") result = ${JSON.stringify(success())};
+      if (before && scenario.startsWith("introduced-assertion")) result = ${JSON.stringify(success())};
       if (before && scenario === "different-assertion") result = result.replace("assertion false", "different assertion");
       fs.writeFileSync(path.join(dir, "test_result.txt"), result);
     `,
     );
+    const remove = fs.rmSync;
+    let retainedBaseline: string | undefined;
+    if (scenario === "introduced-assertion-cleanup-blocked") {
+      t.mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => {
+        const manifest = path.join(p.taskDir, "test-results.json");
+        if (fs.existsSync(manifest)) {
+          const plan = readJson(manifest).plan;
+          const baseline = plan && path.join(path.dirname(plan), "baseline", "validation-workspace.json");
+          if (baseline && fs.existsSync(baseline) && target === readJson(baseline).path) {
+            retainedBaseline = String(target);
+            throw Object.assign(new Error("validation workspace is in use"), { code: "EPERM" });
+          }
+        }
+        remove(target, options);
+      });
+    }
     try {
       const code = await hvigorGate(
         p.taskDir,
@@ -212,7 +267,7 @@ for (const scenario of [
         "auto-test",
       );
       const expected =
-        scenario === "introduced-assertion"
+        scenario.startsWith("introduced-assertion")
           ? "INTRODUCED_TEST_FAILURE"
           : scenario === "different-assertion"
             ? "TEST_BASELINE_INCONCLUSIVE"
@@ -231,10 +286,12 @@ for (const scenario of [
       assert.equal(report.classification, expected);
       assert.equal(report.repairable, expected === "INTRODUCED_TEST_FAILURE");
       assert.match(readText(p.target), /candidate/);
+      if (scenario === "introduced-assertion-cleanup-blocked") assert.ok(retainedBaseline);
     } finally {
       const metadata = path.join(p.taskDir, "validation-workspace.json");
       if (fs.existsSync(metadata))
-        fs.rmSync(readJson(metadata).path, { recursive: true, force: true });
+        remove(readJson(metadata).path, { recursive: true, force: true });
+      if (retainedBaseline) remove(retainedBaseline, { recursive: true, force: true });
     }
   });
 }

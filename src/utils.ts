@@ -67,13 +67,26 @@ export const IGNORED = new Set([
 ]);
 export const isTest = (p: string) =>
   /\/src\/(?:test|ohostest)\//i.test("/" + slash(p));
+export function ignoredProjectEntry(
+  directory: string,
+  entry: fs.Dirent,
+  ignored: Set<string>,
+): boolean {
+  if (!ignored.has(entry.name)) return false;
+  if (!entry.isDirectory() || !["report", "reports", "coverage"].includes(entry.name)) return true;
+  const module = path.join(directory, entry.name);
+  return !(
+    isFile(path.join(module, "oh-package.json5")) &&
+    (isFile(path.join(module, "hvigorfile.ts")) || isFile(path.join(module, "src/main/module.json5")))
+  );
+}
 export function* walk(
   root: string,
   ignored: Set<string> = IGNORED,
 ): Generator<string> {
   if (!isDir(root)) return;
   for (const item of fs.readdirSync(root, { withFileTypes: true })) {
-    if (ignored.has(item.name) || item.isSymbolicLink()) continue;
+    if (ignoredProjectEntry(root, item, ignored) || item.isSymbolicLink()) continue;
     const p = path.join(root, item.name);
     if (item.isDirectory()) yield* walk(p, ignored);
     else if (item.isFile()) yield p;

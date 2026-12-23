@@ -25,6 +25,107 @@ function analyze(
 const textNode = (label: string) =>
   `      Text('${label}')\n        .fontSize(16)\n        .width(100)\n        .height(40)\n        .fontColor(Color.Black)\n        .backgroundColor(Color.White)\n        .borderRadius(2)\n        .opacity(1)`;
 
+test("同宿主草稿搬移完整子树并保留调用顺序，有捕获的子树保留原位", () => {
+  const sample = task("/tmp", "long-method", "Page.ets", "build");
+  const blocks = ["cached", "second", "third", "fourth", "fifth"].map(textNode).join("\r\n").replace(/\r?\n/g, "\r\n");
+  const source = `@ComponentV2\nstruct Page {\n  build() {\n    const cached = this.title;\n    Column() {\n${blocks.replaceAll("'cached'", "cached")}\n    }\n  }\n}`.replace(/\r?\n/g, "\r\n");
+  sample.target.range = { start_line: 3, end_line: 3, column: 3 };
+  sample.message = "Method 'build' is too long. (Current: 41 lines, Max: 24)";
+  const { draft } = longMethodStructure(sample, source, true);
+  assert.equal(typeof draft, "string");
+  assert.match(draft, /Text\(cached\)/);
+  assert.match(draft, /this\.renderText1\(\);[\s\S]*this\.renderText2\(\);/);
+  assert.match(draft, /@Builder\r\n  renderText1\(\) \{\r\n    Text\('second'\)/);
+  assert(!draft.replaceAll("\r\n", "").includes("\n"));
+  assert.equal(longMethodStructure(sample, source.replace("build()", "build(value: string)"), true).draft, undefined);
+});
+
+test("同宿主分支草稿保留提前返回、窄化后的形参类型和副作用顺序", () => {
+  const sample = task("/tmp", "long-method", "Worker.ets", "complete");
+  sample.target.range = { start_line: 2, end_line: 2, column: 3 };
+  sample.message = "Method 'complete' is too long. (Current: 19 weighted lines from 16 code lines, Max: 15)";
+  const source = [
+    "class Worker {",
+    "  complete(error: ErrorInfo | undefined, value: string): void {",
+    "    const prefix = this.prefix;",
+    "    if (error) {",
+    "      this.record(`code ${error.code}`);",
+    "      this.record(error.message);",
+    "      this.reset();",
+    "      this.clear();",
+    "      this.notify(error);",
+    "      this.flush();",
+    "      this.report(error);",
+    "      return;",
+    "    }",
+    "    this.success(prefix, value);",
+    "  }",
+    "}",
+  ].join("\r\n");
+  const { draft, draftKind } = longMethodStructure(sample, source, true);
+  assert.equal(draftKind, "guard");
+  assert.match(draft, /if \(error\) \{\r\n      this\.handleErrorBranch\(error\);\r\n      return;\r\n    \}/);
+  assert.match(draft, /private handleErrorBranch\(error: ErrorInfo\): void \{\r\n    this\.record\(`code \$\{error\.code\}`\);\r\n    this\.record\(error\.message\);/);
+  assert.match(draft, /this\.success\(prefix, value\);[\s\S]*private handleErrorBranch/);
+  assert(!draft.replaceAll("\r\n", "").includes("\n"));
+  for (const unsupported of [
+    source.replace("  complete(", "  static complete("),
+    source.replace("${error.code}", "${prefix}"),
+    source.replace("${error.code}", "${value}"),
+    source.replace("code ${error.code}", "code\r\n  ${error.code}"),
+    source.replace("this.reset();", "if (!this.reset()) return;"),
+    source.replace("this.reset();", "var details = this.reset();"),
+  ]) {
+    assert.equal(longMethodStructure(sample, unsupported, true).draft, undefined);
+  }
+});
+
+test("Builder 草稿补全单语句回调的分号，保留组件调用与更大表达式", () => {
+  const current = task("/tmp", "long-method", "Page.ets", "build");
+  current.target.range = { start_line: 3, end_line: 3, column: 3 };
+  current.message = "Method 'build' is too long. (Current: 40 lines, Max: 33)";
+  const source = `@Component
+struct Page {
+  build() {
+    Column() {
+${textNode("dialog")}
+        .onClick(() => {
+          this.dialog.open({
+            onAccept: () => this.save(),
+          })
+        })
+        .onRelease(() => {
+          this.handler.load()
+            .then(() => this.refresh())
+        })
+        .onFocus(() => {
+          this.handler.check();
+        })
+${Array.from({ length: 16 }, (_, index) => `      Text('label ${index}')`).join("\n")}
+    }
+  }
+}`;
+  const { draft } = longMethodStructure(current, source, true);
+  assert.match(draft, /this\.dialog\.open\(\{[\s\S]*?onAccept: \(\) => this\.save\(\),\s*\}\);\s*\}\)/);
+  assert.match(draft, /this\.handler\.load\(\)\s*\.then\(\(\) => this\.refresh\(\)\)/);
+  assert.match(draft, /this\.handler\.check\(\);\s*\}\)/);
+  assert.match(draft, /Text\('dialog'\)\s*\.fontSize/);
+});
+
+test("Builder 草稿按 UI 软门槛拆分原先越过硬门槛的方法", () => {
+  const taskInfo = task("/tmp", "long-method", "Page.ets", "build");
+  taskInfo.target.range = { start_line: 3, end_line: 3, column: 3 };
+  const blocks = Array.from({ length: 5 }, (_, n) =>
+    "      Row() {\n" + [1, 2, 3].map(p => textNode(`part ${n}/${p}`)).join("\n") + "\n      }");
+  const source = `@Component\nstruct Page {\n  build() {\n    Column() {\n${blocks.join("\n")}\n    }\n  }\n}`;
+  const before = longMethodStructure(taskInfo, source).estimatedSourceLines;
+  assert(before > 120);
+  taskInfo.message = `Method 'build' is too long. (Current: ${before} lines, Max: 120)`;
+  const { draft } = longMethodStructure(taskInfo, source, true);
+  assert.ok(draft);
+  assert(longMethodStructure(taskInfo, draft).estimatedSourceLines <= 80);
+});
+
 test("同名成员按报告位置消歧，不能选择文件中第一个 build", () => {
   const source =
     "@Component\nstruct A {\n  build() {\n    Text('first')\n  }\n}\n@ComponentV2\nstruct B {\n  build() {\n    Text('second')\n  }\n}";

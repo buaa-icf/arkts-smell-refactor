@@ -5,6 +5,7 @@ import fs from "node:fs";
 import {
   moduleBuildPlan,
   addedCompilerErrors,
+  compilerErrorsInNewFiles,
   restoreBuildBaseline,
 } from "../src/build_validation.js";
 import { fixture, makeProject } from "./helpers.js";
@@ -45,6 +46,21 @@ test("基线构建也失败时只归因补丁新增的有位置编译错误", (t
   assert.deepEqual(addedCompilerErrors(baseline, current.replaceAll("ERROR:", "WARN:"), before, after, changes), []);
 });
 
+test("只凭候选新增源码里的定位编译诊断进入定向修复", t => {
+  const root = fixture(t), workspace = path.join(root, "workspace"), taskDir = path.join(root, "task");
+  const fresh = "feature/src/main/ets/Shared.ets", edited = "feature/src/main/ets/Existing.ets";
+  for (const file of [fresh, edited]) writeText(path.join(workspace, file), "useResource();");
+  writeText(path.join(taskDir, "baseline-production", edited), "oldResource();");
+  const diag = (file: string, prefix = "ERROR") =>
+    `${prefix}: 10605030 ArkTS Compiler Error\nError Message: Unknown resource name. At File: ${path.join(workspace, file)}:1:3`;
+  const output = [diag(fresh), diag(edited), diag(fresh, "WARN")].join("\n");
+  const manifest = { changedProductionFiles: [fresh, edited], newProductionFiles: [fresh, edited] };
+  assert.deepEqual(compilerErrorsInNewFiles(output, workspace, taskDir, manifest),
+    [{ filePath: fresh, line: 1, column: 3, message: "Unknown resource name." }]);
+  assert.deepEqual(compilerErrorsInNewFiles(diag(edited), workspace, taskDir, manifest), []);
+  assert.deepEqual(compilerErrorsInNewFiles(output, workspace, taskDir, { ...manifest, newProductionFiles: [] }), []);
+});
+
 test("构建显式选择全部 HAP 和本次变更库模块，不误切到 assembleApp", (t) => {
   const p = makeProject(fixture(t));
   writeJson(path.join(p.source, "build-profile.json5"), {
@@ -75,6 +91,7 @@ test("构建显式选择全部 HAP 和本次变更库模块，不误切到 assem
   ]);
   assert(plan.args.includes("--modules"));
   assert.equal(plan.scope, "module-artifacts-not-app");
+  assert.deepEqual(moduleBuildPlan(p.source, [], true).modules, plan.modules);
 });
 
 test("模块 target 按所选 product 匹配；纯库工程仍构建模块产物", (t) => {
@@ -102,6 +119,7 @@ test("模块 target 按所选 product 匹配；纯库工程仍构建模块产物
     "--modules",
     "lib@phone",
   ]);
+  assert.deepEqual(moduleBuildPlan(p.source, [], true).modules, ["lib@phone"]);
 });
 
 test("构建范围无法确定时阻塞，不猜 product、类型或越界模块", (t) => {

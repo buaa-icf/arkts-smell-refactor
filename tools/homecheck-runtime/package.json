@@ -1,6 +1,6 @@
 {
   "name": "@arkts-refactor/homecheck-runtime",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Pinned, offline ArkTS smell scanner for arkts-smell-refactor",
   "license": "ISC",
   "type": "commonjs",

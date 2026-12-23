@@ -245,3 +245,25 @@ test("Feature Envy SDK 归属使用导入证据而不是 Render/Image/Router 名
   assert.equal(sdk.ownershipKind, "sdk-object");
   assert.equal(sdk.moveFeasibility, "unsafe");
 });
+
+test("业务类型名中包含框架词不改变归属，数组元素和比较按实际接收者分析", t => {
+  const current = task(fixture(t));
+  current.message = "Method 'work' is feature-envious toward 'ImageRouter' (ATFD=6).";
+  const source = `class Panel {
+    cache: History
+    @State index: number = 0
+    work(items: ImageRouter[]) {
+      const chosen = items[this.index]
+      // this.cache.fake = chosen.invalid
+      this.cache.start(); this.cache.update(); this.cache.stop()
+      return chosen.id === chosen.parentId
+    }
+  }`;
+  const a = analyzeFeatureEnvy(current, source);
+  assert.equal(a.receiver, "chosen");
+  assert.equal(a.targetType, "ImageRouter");
+  assert.equal(a.ownershipKind, "business-data");
+  assert.equal(a.writeCount, 0);
+  assert.deepEqual(a.accessedMembers.map((v: Json) => v.name), ["id", "parentId"]);
+  assert.equal(a.receiverCandidates[0].type, "History");
+});

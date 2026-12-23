@@ -611,7 +611,7 @@
       "evidenceSource": "target-symbol",
       "reportedTarget": "ITransactionInfo|undefined",
       "receiver": "this.transactionInfo",
-      "targetType": "ITransactionInfo | undefined\n  timeLineList: Item[]",
+      "targetType": "ITransactionInfo | undefined",
       "ownershipKind": "business-data",
       "classification": "COLLECTION_PROCESSING",
       "metrics": {
@@ -632,12 +632,12 @@
         {
           "receiver": "this.transactionInfo",
           "accessCount": 2,
-          "type": "ITransactionInfo | undefined\n  timeLineList: Item[]"
+          "type": "ITransactionInfo | undefined"
         },
         {
           "receiver": "this.timeLineList",
           "accessCount": 1,
-          "type": null
+          "type": "Item[]"
         },
         {
           "receiver": "item",

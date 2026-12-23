@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { prepareHvigorCache } from "./hvigor_cache.js";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
@@ -23,12 +24,15 @@ import {
   writeText,
 } from "./utils.js";
 import { installCancellationHandlers, runCommand, which } from "./process.js";
+import { deviceToolEnvironment, resolveHdc } from "./device_tools.js";
+import { unsignedTestEnvironment } from "./emulator_unsigned.js";
 import {
   changedCurrentLines,
   freshCopy,
   syncProductionChanges,
 } from "./workspace.js";
 import { buildTestPlan, freezeTestPlan } from "./test_plan.js";
+import { selectTestEndpoint } from "./device_diagnostics.js";
 import { resultEvidence, runTestPlan } from "./test_execution.js";
 import { compareFailedTestJob, singleTestDevice } from "./test_baseline.js";
 import { writeTestState } from "./test_progress.js";
@@ -50,7 +54,7 @@ import { bundledDevecoCli } from "./deveco_cli.js";
 import { signingSource } from "./batch_workspace.js";
 import { addedLintIssues, parseDevecoLintReport } from "./linter_report.js";
 import { repairLongCallLines } from "./linter_repair.js";
-import { addedCompilerErrors, moduleBuildPlan, restoreBuildBaseline } from "./build_validation.js";
+import { addedCompilerErrors, compilerErrorsInNewFiles, moduleBuildPlan, restoreBuildBaseline } from "./build_validation.js";
 import { captureEnvironment, capturedToolchain, successfulBuildToolchain, toolchainEnvironment } from "./build_toolchain.js";
 import {
   prepareSigning,
@@ -158,7 +162,7 @@ export function devecoEnvironment(hvigor: string): NodeJS.ProcessEnv {
     env.JAVA_HOME = java;
     env.PATH = path.join(java, "bin") + path.delimiter + (env.PATH ?? "");
   }
-  return env;
+  return deviceToolEnvironment(hvigor, env);
 }
 
 export function validationWorkspace(taskDir: string, source: string): string {
@@ -175,10 +179,18 @@ export function validationWorkspace(taskDir: string, source: string): string {
   return workspace;
 }
 
+function disableValidationDaemon(workspace: string): void {
+  const file = path.join(workspace, "hvigor", "hvigor-config.json5");
+  const config = readJson5(file);
+  if (config.execution?.daemon !== false)
+    writeJson(file, { ...config, execution: { ...config.execution, daemon: false } });
+}
+
 export async function devecoBuildGate(
   taskDir: string,
   source: string,
   deveco: string,
+  baselineOnly = false,
 ): Promise<number> {
   const evidenceFile = path.join(taskDir, "build-evidence.json"),
     runId = stamp();
@@ -205,9 +217,9 @@ export async function devecoBuildGate(
     return blocked(
       "当前 DevEco Code 的官方 CLI/平台实现包缺失；使用 Node 22+ 修复该 DevEco Code 安装并包含 optional 依赖，不回退搜索 hvigorw PATH",
     );
-  let scope: Json;
+  let scope: Json, manifest: Json;
   try {
-    const manifest = isFile(path.join(taskDir, "refactor-changes.json"))
+    manifest = isFile(path.join(taskDir, "refactor-changes.json"))
       ? readJson(path.join(taskDir, "refactor-changes.json"))
       : {};
     scope = moduleBuildPlan(source, [
@@ -215,7 +227,7 @@ export async function devecoBuildGate(
       ...(manifest.changedProductionResources ?? []).map((r: string | Json) =>
         typeof r === "string" ? r : r.filePath,
       ),
-    ]);
+    ], baselineOnly);
   } catch (e) {
     return blocked("无法读取构建 profile：" + String(e));
   }
@@ -228,6 +240,7 @@ export async function devecoBuildGate(
       workspace,
       stage: "build" as const,
       required: raw.raw?.testKind === "instrument-test",
+      emulatorUnsigned: process.env.ARKTS_EMULATOR_UNSIGNED === "1",
       ...signingSource(taskDir, source, raw.workspace_root ?? raw.workspaceRoot),
     },
     signing = await prepareSigning(signingOptions);
@@ -235,13 +248,20 @@ export async function devecoBuildGate(
     `SIGNING_PREPARATION status=${signing.report.status} required=${signingOptions.required}`,
   );
   if (!signing.ready) return blocked(signing.report.reason, { classification: "SIGNING_UNAVAILABLE" });
+  const withoutDaemon = baselineOnly || !!process.env.ARKTS_BATCH_RECOVERY_TOKEN;
+  // Validation copies are short-lived. Keep Hvigor inside the process tree the batch can stop.
+  if (withoutDaemon) disableValidationDaemon(workspace);
   const command = [process.execPath, cli.entry, ...scope.args];
   const captureDir = path.join(taskDir, "build-toolchain", runId);
+  if (process.env.ARKTS_HVIGOR_SEED) {
+    const cache = await prepareHvigorCache(workspace, process.env).catch(() => "unavailable");
+    console.log("HVIGOR_OFFLINE_CACHE " + cache);
+  }
   const buildEnv = captureEnvironment(captureDir);
   console.log(
     `BUILD_ENGINE devecocli version=${cli.version}; cwd=${workspace}`,
   );
-  const run = await runCommand(command, { cwd: workspace, env: buildEnv });
+  const run = await runCommand(command, { cwd: workspace, env: buildEnv, timeoutSeconds: baselineOnly ? 900 : undefined });
   let toolchain: Json;
   try {
     toolchain = { ...capturedToolchain(captureDir, workspace), status: "CONFIRMED" };
@@ -274,7 +294,7 @@ export async function devecoBuildGate(
   if (run.error || run.timedOut || run.cancelled)
     return blocked(run.error ?? "官方 CLI 执行被中断或超时", evidence);
   if (
-    signingOptions.required &&
+    signingOptions.required && signing.report.status !== "UNSIGNED_EMULATOR" &&
     (signingToolFailure(output) ||
       (run.code === 0 && !/@SignHap\b/.test(output)))
   ) {
@@ -283,6 +303,11 @@ export async function devecoBuildGate(
     saveSigningReport(signingOptions, signing.report);
     return blocked("实际签名失败、被跳过或没有签名完成证据", evidence);
   }
+  if (
+    run.code !== 0 &&
+    /Unable to find ['"]sdk\.dir['"].*OHOS_BASE_SDK_HOME/i.test(output)
+  )
+    return blocked("此 OpenHarmony 工程需要独立 SDK。请指定 -OpenHarmonySdk 或 OHOS_BASE_SDK_HOME，详见编译日志。", evidence);
   if (
     run.code !== 0 &&
     /implementation package.*not installed|DevEco (?:Studio|CLI).*not found|(?:SDK|Java|JDK|toolchain).*(?:not found|not installed|missing|invalid)|ERR_REQUIRE_ESM|not a valid DevEco|No DevEco|No supported.*(?:Studio|tool)|Could not (?:find|detect).*DevEco/i.test(
@@ -297,15 +322,25 @@ export async function devecoBuildGate(
     );
   const passed = run.code === 0 && completed;
   signing.report.verification =
-    passed && signingOptions.required
+    passed && signingOptions.required && signing.report.status !== "UNSIGNED_EMULATOR"
       ? "BUILD_SIGNING_COMPLETED_INSTALLATION_NOT_VERIFIED"
       : "NOT_REQUIRED_OR_NOT_CONFIRMED";
   saveSigningReport(signingOptions, signing.report);
   if (!passed) {
+    if (baselineOnly) {
+      writeJson(evidenceFile, { ...evidence, status: "FAIL", reason: "原工程编译失败，见 devecocli-build.log" });
+      return 1;
+    }
     const baselineEvidenceFile = path.join(
       taskDir,
       "build-baseline-evidence.json",
     );
+    const introducedErrors = compilerErrorsInNewFiles(output, workspace, taskDir, manifest);
+    if (introducedErrors.length) {
+      writeJson(baselineEvidenceFile, { status: "NOT_RUN", runId, reason: "编译诊断位于本轮新增源码" });
+      writeJson(evidenceFile, { ...evidence, status: "FAIL", classification: "NEW_SOURCE_BUILD_ERRORS", introducedErrors });
+      return 1;
+    }
     writeJson(evidenceFile, {
       ...evidence,
       status: "RUNNING_BASELINE",
@@ -323,6 +358,7 @@ export async function devecoBuildGate(
         });
       if (!baselineSigning.ready)
         throw new Error("基线签名环境不可用：" + baselineSigning.report.reason);
+      if (withoutDaemon) disableValidationDaemon(baselineWorkspace);
       console.log(
         "BUILD_BASELINE: 当前构建失败，正在用相同模块参数验证重构前基线",
       );
@@ -406,6 +442,7 @@ export async function hvigorGate(
   module?: string,
   sharedToolchain?: Json,
   officialCliEntry?: string,
+  baselineWorkspace?: string,
 ): Promise<number> {
   let plan: Json | null = null;
   if (["auto-test", "test", "onDeviceTest"].includes(taskName)) {
@@ -429,10 +466,13 @@ export async function hvigorGate(
       return 3;
     }
   }
-  const workspace = validationWorkspace(taskDir, source);
+  const workspace = baselineWorkspace ?? validationWorkspace(taskDir, source);
   const rawTask = isFile(path.join(taskDir, "task.json"))
     ? readJson(path.join(taskDir, "task.json"))
     : {};
+  const executionEnv = sharedToolchain
+    ? deviceToolEnvironment(sharedToolchain.hvigor, toolchainEnvironment(sharedToolchain))
+    : devecoEnvironment(hvigor);
   const signingOptions = {
     taskDir,
     workspace,
@@ -441,10 +481,9 @@ export async function hvigorGate(
       ? plan.jobs.some((job: Json) => job.kind === "instrument")
       : rawTask.raw?.testKind === "instrument-test",
     ...signingSource(taskDir, source, rawTask.workspace_root ?? rawTask.workspaceRoot),
-    hdc: sharedToolchain?.hdc ?? [
-      path.resolve(hvigor, "../../sdk/default/openharmony/toolchains/hdc.exe"),
-      path.resolve(hvigor, "../../sdk/default/openharmony/toolchains/hdc"),
-    ].find(isFile),
+    hdc: sharedToolchain?.hdc ?? resolveHdc({ hvigor, env: executionEnv }) ?? "",
+    env: executionEnv,
+    emulatorUnsigned: process.env.ARKTS_EMULATOR_UNSIGNED === "1",
   };
   const signing = await prepareSigning(signingOptions);
   console.log(
@@ -457,6 +496,9 @@ export async function hvigorGate(
         status: "BLOCKED",
         classification: "SIGNING_UNAVAILABLE",
         reason: signing.report.reason,
+        reasonCode: signing.report.reasonCode,
+        action: signing.report.action,
+        deviceCheck: signing.report.deviceCheck,
         jobs: [],
       });
     return 3;
@@ -477,22 +519,53 @@ export async function hvigorGate(
   }
   if (plan) {
     const launcher = sharedToolchain ? [sharedToolchain.node, sharedToolchain.hvigor] : hvigorLauncher(hvigor);
-    const env = sharedToolchain ? toolchainEnvironment(sharedToolchain) : devecoEnvironment(hvigor);
-    const device = signingOptions.required ? await singleTestDevice(signingOptions.hdc, workspace) : null;
+    const env: NodeJS.ProcessEnv = { ...executionEnv };
+    let instrumentEnv: NodeJS.ProcessEnv | undefined;
+    const unsigned = signing.report.status === "UNSIGNED_EMULATOR";
+    if (signingOptions.required && signingOptions.hdc) {
+      const modules = plan.jobs.filter((job: Json) => job.kind === "instrument").map((job: Json) => job.modulePath);
+      const selection = await selectTestEndpoint(signingOptions.hdc, workspace, env, modules, unsigned);
+      if (selection) {
+        writeJson(path.join(taskDir, "test-abi.json"), selection);
+        if (selection.port) env.OHOS_HDC_SERVER_PORT = selection.port;
+        if (selection.target) env.ARKTS_TEST_DEVICE = selection.target;
+      }
+      env.ARKTS_TEST_HDC = signingOptions.hdc;
+    }
+    if (unsigned) {
+      try { instrumentEnv = unsignedTestEnvironment(sharedToolchain?.hvigor ?? hvigor, signingOptions.hdc, env); }
+      catch (error) {
+        writeTestState(path.join(taskDir, "test-results.json"), { status: "BLOCKED",
+          classification: "UNSIGNED_EMULATOR_TOOLCHAIN_UNAVAILABLE", reason: String(error), jobs: [] });
+        return 3;
+      }
+    }
+    const device = signingOptions.required && !baselineWorkspace
+      ? await singleTestDevice(signingOptions.hdc, workspace, env) : null;
     const testPlan = plan;
-    let code = await runTestPlan(taskDir, workspace, testPlan, launcher, env, signing.redact);
-    if (code === 1) code = await compareFailedTestJob(taskDir, testPlan, async (directory, job) => {
-      if (job.kind === "instrument" && (!device || device !== await singleTestDevice(signingOptions.hdc, workspace)))
+    let code = await runTestPlan(taskDir, workspace, testPlan, launcher, env, signing.redact, instrumentEnv);
+    const localOhpm = sharedToolchain && officialCliEntry && process.env.ARKTS_BATCH_RECOVERY_TOKEN
+      ? path.resolve(path.dirname(sharedToolchain.hvigor), "../../ohpm/bin", process.platform === "win32" ? "ohpm.bat" : "ohpm")
+      : undefined;
+    if (code === 1 && !baselineWorkspace) code = await compareFailedTestJob(taskDir, testPlan, async (directory, job, localOnly) => {
+      if (job.kind === "instrument" && (!device || device !== await singleTestDevice(signingOptions.hdc, workspace, env)))
         throw new Error("无法确认候选与基线使用同一台测试设备");
       // Copy the signed project configuration. Keep the baseline and its artifacts out of the candidate.
       const baselineWorkspace = validationWorkspace(directory, workspace);
       try {
         const restored = restoreBuildBaseline(taskDir, source, baselineWorkspace);
         writeJson(path.join(directory, "restoration.json"), restored);
-        if (sharedToolchain && officialCliEntry) {
+        if (localOnly && localOhpm) {
+          disableValidationDaemon(baselineWorkspace);
+          const installed = await runCommand([localOhpm, "install"], {
+            cwd: baselineWorkspace, env: executionEnv, timeoutSeconds: 30,
+          });
+          writeText(path.join(directory, "prepare.log"), signing.redact(installed.output));
+          if (installed.code !== 0) throw new Error("本地测试基线依赖准备失败");
+        } else if (sharedToolchain && officialCliEntry) {
           const files = [...restored.restored.map((r: Json) => r.file), ...restored.removedNewFiles];
           const scope = moduleBuildPlan(workspace, files);
-          const built = await runCommand([process.execPath, officialCliEntry, ...scope.args], { cwd: baselineWorkspace, env });
+          const built = await runCommand([process.execPath, officialCliEntry, ...scope.args], { cwd: baselineWorkspace, env: executionEnv });
           writeText(path.join(directory, "prepare.log"), signing.redact(built.output));
           if (built.code !== 0 || !/Build completed successfully/i.test(built.output))
             throw new Error("相同构建范围下原始基线准备失败，见 prepare.log");
@@ -501,13 +574,19 @@ export async function hvigorGate(
           writeText(path.join(directory, "prepare.log"), signing.redact(install.output));
           if (install.code !== 0) throw new Error("原始基线依赖准备失败，见 prepare.log");
         }
-        await runTestPlan(directory, baselineWorkspace, { ...testPlan, jobs: [job] }, launcher, env, signing.redact);
-        if (job.kind === "instrument" && device !== await singleTestDevice(signingOptions.hdc, workspace))
+        await runTestPlan(directory, baselineWorkspace, { ...testPlan, jobs: [job] }, launcher, env, signing.redact, instrumentEnv);
+        if (job.kind === "instrument" && device !== await singleTestDevice(signingOptions.hdc, workspace, env))
           throw new Error("测试设备已变化，无法比较本次基线");
       } finally {
-        removeGenerated(baselineWorkspace, path.dirname(workspace));
+        try {
+          removeGenerated(baselineWorkspace, path.dirname(workspace));
+        } catch (error) {
+          // A cleanup failure cannot invalidate the frozen test artifacts or
+          // replace an error raised by the replay itself.
+          console.warn("TEST_BASELINE_CLEANUP: " + signing.redact(String(error)));
+        }
       }
-    }, signing.redact);
+    }, signing.redact, !!localOhpm && isFile(localOhpm));
     signing.report.verification =
       signingOptions.required && code === 0
         ? "DEVICE_TEST_EXECUTION_CONFIRMED"
@@ -519,11 +598,11 @@ export async function hvigorGate(
   }
   const result = await runCommand(
     [...hvigorLauncher(hvigor), taskName, "--no-daemon"],
-    { cwd: workspace, env: devecoEnvironment(hvigor) },
+    { cwd: workspace, env: executionEnv },
   );
   console.log(signing.redact(result.output));
   if (
-    signingOptions.required &&
+    signingOptions.required && signing.report.status !== "UNSIGNED_EMULATOR" &&
     (signingToolFailure(result.output) ||
       (result.code === 0 && !/@SignHap\b/.test(result.output)))
   ) {
@@ -536,7 +615,7 @@ export async function hvigorGate(
     return 3;
   }
   signing.report.verification =
-    signingOptions.required && result.code === 0
+    signingOptions.required && signing.report.status !== "UNSIGNED_EMULATOR" && result.code === 0
       ? "BUILD_SIGNING_COMPLETED_INSTALLATION_NOT_VERIFIED"
       : "NOT_REQUIRED_OR_NOT_CONFIRMED";
   saveSigningReport(signingOptions, signing.report);
@@ -551,15 +630,19 @@ export async function hvigorGate(
   }
   return result.code ?? 3;
 }
-export async function devecoTestGate(taskDir: string, source: string, deveco: string): Promise<number> {
+export async function devecoTestGate(
+  taskDir: string, source: string, deveco: string, baselineBuildDir?: string,
+): Promise<number> {
   try {
     const cli = bundledDevecoCli(deveco);
     if (!cli) throw new Error("所选 DevEco Code 的官方 CLI 不完整");
-    const workspace = readJson(path.join(taskDir, "validation-workspace.json")).path;
-    const toolchain = successfulBuildToolchain(taskDir, source, workspace, cli.entry);
+    const buildDir = baselineBuildDir ?? taskDir;
+    const workspace = readJson(path.join(buildDir, "validation-workspace.json")).path;
+    const toolchain = successfulBuildToolchain(buildDir, source, workspace, cli.entry);
     writeJson(path.join(taskDir, "test-toolchain.json"), toolchain);
     console.log(`TEST_ENGINE buildRunId=${toolchain.buildRunId}; SDK=${toolchain.sdk}; Hvigor=${toolchain.hvigor}`);
-    return await hvigorGate(taskDir, source, toolchain.hvigor, undefined, "auto-test", undefined, toolchain, cli.entry);
+    return await hvigorGate(taskDir, source, toolchain.hvigor, undefined, "auto-test", undefined,
+      toolchain, cli.entry, baselineBuildDir ? workspace : undefined);
   } catch (e) {
     console.error("TEST_GATE_BLOCKED: " + String(e));
     writeTestState(path.join(taskDir, "test-results.json"), {
