@@ -21,7 +21,7 @@ const repository = path.resolve(
 const skillSource = path.join(repository, "skills/arkts-smell-refactor");
 const bridgeRelative = "deveco-plugin/src/main/resources/bridge";
 const batchRunner = "tools/deveco-batch-100-runner.mjs";
-const batchHostModules = ["deveco-host.mjs", "deveco-native.mjs", "case-evidence.mjs", "case-workflow.mjs", "case-timing.mjs", "batch-preflight.mjs", "source-fragments.mjs", "watch-trace.mjs"];
+const batchHostModules = ["deveco-host.mjs", "deveco-native.mjs", "case-evidence.mjs", "case-workflow.mjs", "case-timing.mjs", "batch-preflight.mjs", "source-fragments.mjs", "watch-trace.mjs", "batch-repositories.mjs"];
 const batchDataset = "data/batch-100.json";
 const batchFragments = "data/batch-source-fragments.json";
 const releaseSources = ["tools/run_batch_100.ps1", batchDataset];
@@ -366,7 +366,13 @@ function buildContents(staging) {
   );
   if (inputDigest !== sourceDigest())
     throw new Error("打包期间源码发生变化，请重试");
+  // Source archives have no Git metadata. Never attribute a dirty build to HEAD.
+  const git = (...args) => spawnSync("git", args, { cwd: repository, windowsHide: true, encoding: "utf8" });
+  const clean = info(path.join(repository, ".git")) && git("status", "--porcelain", "--untracked-files=no");
+  const toolCommit = clean?.status === 0 && !clean.stdout.trim()
+    ? git("rev-parse", "HEAD").stdout?.trim() : null;
   writeJson(path.join(staging, "package-manifest.json"), {
+    toolCommit: /^[a-f0-9]{40}$/.test(toolCommit) ? toolCommit : null,
     schemaVersion: 1,
     format: "arkts-smell-refactor-portable",
     version: pkg.version,

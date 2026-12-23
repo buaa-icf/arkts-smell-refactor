@@ -15,6 +15,7 @@ const { ownedRuns, recoveryFacts, evaluateSession } = await import(new URL("case
 const { runPreflight, runProjectQueue } = await import(new URL("batch-preflight.mjs", moduleRoot));
 const { readWorkspaceReady, refactorLimitMs, sampleTiming } = await import(new URL("case-timing.mjs", moduleRoot));
 const { fragmentEvidence } = await import(new URL("source-fragments.mjs", moduleRoot));
+const { repoOptions, prepareRepositories } = await import(new URL("batch-repositories.mjs", moduleRoot));
 const rules = new Set(["feature-envy", "long-method", "switch-statement", "code-clone-fragment"]
   .map(name => "@extrulesproject/" + name + "-check"));
 // Keep the same source/config/resource boundary as Skill's frozen project snapshot.
@@ -51,8 +52,8 @@ function writeJson(file, value) {
 }
 
 function options(argv) {
-  const switches = ["--list", "--recover", "--preflight-only", "--skip-preflight", "--signed", "--show-trace", "--native-ui"];
-  const parameters = ["--dataset", "--workspace", "--skill-dir", "--output", "--config", "--start", "--end",
+  const switches = ["--list", "--recover", "--prepare-only", "--preflight-only", "--skip-preflight", "--signed", "--show-trace", "--native-ui"];
+  const parameters = ["--repo-mode", "--repo-root", "--repo-lock", "--dataset", "--workspace", "--skill-dir", "--output", "--config", "--start", "--end",
     "--deveco", "--openharmony-sdk", "--model", "--timeout-seconds", "--jobs"];
   const values = {};
   for (let i = 0; i < argv.length; i++) {
@@ -75,6 +76,8 @@ function options(argv) {
   if (values["--list"] && values["--preflight-only"]) throw new Error("--list 不能与 --preflight-only 同时使用");
   if (values["--skip-preflight"] && (values["--preflight-only"] || values["--list"]))
     throw new Error("--skip-preflight 不能与 --preflight-only 或 --list 同时使用");
+  if (values["--prepare-only"] && (values["--list"] || values["--preflight-only"]))
+    throw new Error("--prepare-only 不能与 --list 或 --preflight-only 同时使用");
   return values;
 }
 
@@ -518,6 +521,38 @@ async function runCase(selected, setup, signal) {
   return info;
 }
 
+// Only select tests. No SDK, model, emulator or timed candidate execution here.
+async function checkInputs(selected, output, signal) {
+  const dist = fs.existsSync(new URL("../runtime/dist/test_plan.js", import.meta.url))
+    ? "../runtime/dist/" : "../dist/";
+  const load = file => import(new URL(dist + file + ".js", import.meta.url));
+  const [{ normalizeIssues }, { taskForScannedIssue }, { buildTestPlan }] =
+    await Promise.all(["ide/scan", "ide/candidates", "test_plan"].map(load));
+  const errors = [], checks = [];
+  for (const sample of selected) {
+    signal.throwIfAborted();
+    const { item, project, report } = sample;
+    try {
+      const proof = fragmentEvidence(sample);
+      const [issue] = normalizeIssues(report, project);
+      const dir = path.join(output, "inputs", String(item.ordinal));
+      fs.mkdirSync(dir, { recursive: true });
+      const task = taskForScannedIssue({ ...issue, rawMessage: { ...issue.rawMessage, testKind: item.testKind } },
+        project, project, path.join(dir, "input.json"));
+      writeJson(path.join(dir, "task.json"), task);
+      const plan = buildTestPlan(dir, project);
+      checks.push({ ordinal: item.ordinal, files: proof.files, tests: plan.jobs.map(j => ({
+        kind: j.kind, module: j.modulePath, files: j.testFiles,
+      })) });
+    } catch (err) { errors.push({ ordinal: item.ordinal, file: item.filePath, error: err.message }); }
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  writeJson(path.join(output, "inputs.json"), { checks, errors });
+  if (errors.length) throw new Error("批次输入不兼容，详见 inputs.json：" +
+    errors.map(e => "#" + e.ordinal + " " + e.error).join("；"));
+  console.log("源码片段和业务测试计划已核对：" + checks.length + " 条");
+}
+
 export async function runBatch(argv, testHost = {}) {
   const args = options(argv);
   const base = testHost.stateRoot ?? path.join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME ||
@@ -530,14 +565,16 @@ export async function runBatch(argv, testHost = {}) {
     ...(fs.existsSync(activeCases) ? fs.readdirSync(activeCases).filter(name => /^\d+\.json$/.test(name))
       .map(name => path.join(activeCases, name)) : []),
   ];
-  let cases, dataset, datasetDigest, workspacePath;
+  let cases, dataset, datasetDigest, workspacePath, repos, samplesSha256, managed;
   if (!args["--recover"]) {
     if (!args["--dataset"]) throw new Error("请用 --dataset 指定 JSON 清单");
     dataset = fs.realpathSync(args["--dataset"]);
     const data = fs.readFileSync(dataset);
     datasetDigest = createHash("sha256").update(data).digest("hex");
     const manifest = JSON.parse(data.toString("utf8").replace(/^\uFEFF/, ""));
-    cases = select(Array.isArray(manifest) ? manifest : manifest?.samples, args);
+    const records = Array.isArray(manifest) ? manifest : manifest?.samples;
+    cases = select(records, args);
+    samplesSha256 = createHash("sha256").update(JSON.stringify(records)).digest("hex");
     if (args["--list"]) {
       for (const item of cases) console.log(`${item.ordinal}\t${item.testKind}\t${item.messages[0].rule}\t${item.filePath}`);
       return 0;
@@ -545,7 +582,7 @@ export async function runBatch(argv, testHost = {}) {
     workspacePath = args["--workspace"];
     if (!workspacePath && typeof manifest.workspaceRoot === "string" && manifest.workspaceRoot.trim())
       workspacePath = path.resolve(path.dirname(dataset), manifest.workspaceRoot);
-    if (!workspacePath) throw new Error("请在清单中填写 workspaceRoot，或用 --workspace 指定包含各 sourceProject 检出目录的父目录");
+    repos = repoOptions(args, workspacePath, cases);
   }
   // A single loopback listener serializes independent runners, regardless of cwd or user.
   const endpoint = testHost.endpoint ?? { host: "127.0.0.1", port: 49731, exclusive: true };
@@ -573,9 +610,17 @@ export async function runBatch(argv, testHost = {}) {
     }
     if (existsFile(preflightMarker) || journals().length)
       throw new Error("上次批测未完成。确认相关进程已停止后运行 --recover：" + base);
+    const entry = launcher(args["--skill-dir"]);
+    const pkg = path.resolve(path.dirname(entry), "../package-manifest.json");
+    const bundle = existsFile(pkg) ? readJson(pkg) : {};
+    const identity = { toolCommit: bundle.toolCommit ?? null, skillVersion: bundle.version ?? null,
+      skillSourceDigest: bundle.sourceDigest ?? null, samplesSha256, datasetSha256: datasetDigest };
+    if (repos.mode !== "local") {
+      managed = await prepareRepositories(repos, identity, controller.signal, testHost.repoUrl);
+      workspacePath = managed.workspace;
+    }
     const workspace = fs.realpathSync(workspacePath);
     const selected = cases.map(item => locate(item, workspace));
-    const entry = launcher(args["--skill-dir"]);
     const config = args["--config"] ? fs.realpathSync(args["--config"]) : undefined;
     const outputParent = path.resolve(args["--output"] || path.join(base, "results"));
     const canonical = name => fs.existsSync(name) ? fs.realpathSync(name) : path.join(canonical(path.dirname(name)), path.basename(name));
@@ -586,8 +631,6 @@ export async function runBatch(argv, testHost = {}) {
     fs.mkdirSync(actualParent, { recursive: true });
     const output = fs.mkdtempSync(path.join(actualParent, "batch-"));
     console.log("批量实验目录：" + output);
-    const pkg = path.resolve(path.dirname(entry), "../package-manifest.json");
-    const bundle = existsFile(pkg) ? readJson(pkg) : {};
     const settings = path.resolve(path.dirname(entry), "../settings.json");
     const command = args["--deveco"] || (config && readJson(config).deveco) ||
       (existsFile(settings) && readJson(settings).deveco) || "deveco";
@@ -597,6 +640,16 @@ export async function runBatch(argv, testHost = {}) {
     const openHarmonySdk = args["--openharmony-sdk"] && fs.realpathSync(args["--openharmony-sdk"]);
     if (openHarmonySdk && !fs.statSync(openHarmonySdk).isDirectory())
       throw new Error("OpenHarmony SDK 根路径必须为目录：" + openHarmonySdk);
+    const repositories = managed?.repositories ?? Object.fromEntries(repos.names.map(name =>
+      [name, repositoryHead(path.join(workspace, name))]));
+    const repoLock = { schemaVersion: 1, mode: repos.mode, ...identity, repositories,
+      toolMain: managed?.toolMain ?? null, options: { first: cases[0].ordinal, last: cases.at(-1).ordinal,
+        jobs, unsigned, skipPreflight, model, nativeUI: !!args["--native-ui"], timeoutMs } };
+    writeJson(path.join(output, "repos.lock.json"), repoLock);
+    if (managed || args["--prepare-only"]) {
+      await checkInputs(selected, output, controller.signal);
+      if (args["--prepare-only"]) return 0;
+    }
     const sources = new Map();
     for (const item of selected)
       if (!sources.has(item.project)) sources.set(item.project, baseline(item.project));
@@ -618,7 +671,7 @@ export async function runBatch(argv, testHost = {}) {
       return env;
     };
     const results = [];
-    const summary = { mode: "deveco-run-e2e", command, model, dataset, datasetSha256: datasetDigest, workspace,
+    const summary = { mode: "deveco-run-e2e", repoMode: repos.mode, repositories, command, model, dataset, datasetSha256: datasetDigest, workspace,
       first: cases[0].ordinal, last: cases.at(-1).ordinal, skillDirectory: path.dirname(path.dirname(entry)),
       skillVersion: bundle.version ?? null, skillSourceDigest: bundle.sourceDigest ?? null, jobs, unsigned,
       nativeUI: args["--native-ui"] === true,
@@ -708,7 +761,9 @@ export async function runBatch(argv, testHost = {}) {
     await device?.close();
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
-    await unlock();
+    try {
+      if (managed && !existsFile(preflightMarker) && !journals().length) await managed.cleanup();
+    } finally { await unlock(); }
   }
 }
 

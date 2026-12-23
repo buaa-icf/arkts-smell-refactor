@@ -3,9 +3,20 @@
 .SYNOPSIS
 Verify original smells, builds and tests before starting the DevEco Code Skill batch.
 .DESCRIPTION
-The bundled batch-100.json is used by default. Set workspaceRoot in that file to the
-directory containing the source repositories, or pass -Workspace explicitly.
+The bundled batch-100.json is used by default. Without a workspace, synchronize
+the selected business repositories from main. An explicit workspace stays offline.
 With no range specified, the runner processes the entire dataset. Unsigned emulator testing is enabled by default.
+.PARAMETER RepoMode
+Latest resolves main once per batch. Pinned uses validated commits or -RepoLock.
+Local uses -Workspace or workspaceRoot and never contacts the remote.
+.PARAMETER RepoRoot
+Parent of the managed cache and transient checkouts. Defaults to ~/.arkts-batch.
+.PARAMETER RepoLock
+Replay the business commits from repos.lock.json using the same dataset and Skill.
+.PARAMETER PrepareOnly
+Validate source fragments and select business tests without SDK, device or model.
+.PARAMETER UpdateTool
+Build a separate release from the official tool main branch, then exit.
 .PARAMETER Jobs
 Maximum concurrent projects. Cases sharing a project run serially.
 .PARAMETER PreflightOnly
@@ -46,6 +57,11 @@ param(
   [Alias('DatasetPath')]
   [string]$Dataset,
   [Parameter(ParameterSetName = 'Run')][string]$Workspace,
+  [Parameter(ParameterSetName = 'Run')][ValidateSet('Latest','Pinned','Local')][string]$RepoMode,
+  [Parameter(ParameterSetName = 'Run')][string]$RepoLock,
+  [Parameter(ParameterSetName = 'Run')][Parameter(ParameterSetName = 'Update')][string]$RepoRoot,
+  [Parameter(ParameterSetName = 'Run')][switch]$PrepareOnly,
+  [Parameter(Mandatory = $true, ParameterSetName = 'Update')][switch]$UpdateTool,
   [Parameter(ParameterSetName = 'Run')]
   [ValidateRange(1, 2147483647)]
   [int]$StartOrdinal = 1,
@@ -71,6 +87,24 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($UpdateTool) {
+  if (-not $RepoRoot) { $RepoRoot = Join-Path $HOME '.arkts-batch' }
+  $build = Join-Path ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RepoRoot)) ("releases/" + [guid]::NewGuid().ToString('N').Substring(0,12))
+  $source = Join-Path $build 'source'
+  $package = Join-Path $build 'pack/arkts-smell-refactor'
+  New-Item -ItemType Directory -Path $build -Force | Out-Null
+  & git -c core.autocrlf=false clone --depth=1 --branch main --single-branch https://github.com/buaa-icf/arkts-smell-refactor.git $source
+  if ($LASTEXITCODE -ne 0) { throw 'Could not fetch the official tool main branch.' }
+  Push-Location -LiteralPath $source
+  try {
+    & npm.cmd ci --no-audit --no-fund
+    if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
+    & $NodeExe scripts/package-skill.mjs --output $package
+    if ($LASTEXITCODE -ne 0) { throw 'Skill build failed.' }
+  } finally { Pop-Location }
+  Write-Output ("New launcher: " + (Join-Path $build 'pack/run_batch_100.ps1'))
+  exit 0
+}
 if (-not $SkillDirectory) {
   $SkillDirectory = Join-Path $PSScriptRoot 'arkts-smell-refactor'
   if (-not (Test-Path -LiteralPath (Join-Path $SkillDirectory 'scripts/batch-100-runner.mjs') -PathType Leaf)) {
@@ -82,6 +116,10 @@ if (-not $SkillDirectory) {
 $runner = Join-Path $SkillDirectory 'scripts/batch-100-runner.mjs'
 if (-not (Test-Path -LiteralPath $runner -PathType Leaf)) {
   throw "Batch runner missing at '$runner'. Extract the complete Skill release next to this script, or pass -SkillDirectory."
+}
+if (-not $Recover -and -not $ListOnly -and
+    -not (Test-Path -LiteralPath (Join-Path $SkillDirectory 'scripts/e2e_test_skill_ver/batch-repositories.mjs') -PathType Leaf)) {
+  throw 'This Skill predates repository synchronization. Repackage the tool or run -UpdateTool and use the new launcher.'
 }
 foreach ($module in @('deveco-host.mjs', 'case-evidence.mjs', 'batch-preflight.mjs')) {
   if (-not (Test-Path -LiteralPath (Join-Path $SkillDirectory "scripts/e2e_test_skill_ver/$module") -PathType Leaf)) {
@@ -103,6 +141,10 @@ if (-not $Dataset) {
 }
 $runnerArgs = @($runner, '--dataset', $Dataset, '--skill-dir', $SkillDirectory, '--start', "$StartOrdinal", '--jobs', "$Jobs")
 if ($EndOrdinal -gt 0) { $runnerArgs += @('--end', "$EndOrdinal") }
+if ($RepoMode) { $runnerArgs += @('--repo-mode', $RepoMode) }
+if ($RepoLock) { $runnerArgs += @('--repo-lock', $RepoLock) }
+if ($RepoRoot) { $runnerArgs += @('--repo-root', $RepoRoot) }
+if ($PrepareOnly) { $runnerArgs += '--prepare-only' }
 if ($Workspace) { $runnerArgs += @('--workspace', $Workspace) }
 if ($OutputDirectory) { $runnerArgs += @('--output', $OutputDirectory) }
 if ($Config) { $runnerArgs += @('--config', $Config) }
@@ -114,7 +156,7 @@ if ($ListOnly) { $runnerArgs += '--list' }
 if ($PreflightOnly) { $runnerArgs += '--preflight-only' }
 if ($SkipPreflight) { $runnerArgs += '--skip-preflight' }
 if ($Signed) { $runnerArgs += '--signed' }
-if ($ShowTrace -and -not $ListOnly) { $runnerArgs += '--show-trace' }
+if ($ShowTrace -and -not $ListOnly -and -not $PrepareOnly) { $runnerArgs += '--show-trace' }
 if ($NativeUI) { $runnerArgs += '--native-ui' }
 & $node.Source @runnerArgs
 exit $LASTEXITCODE

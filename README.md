@@ -1,6 +1,6 @@
 # ArkTS 代码异味重构与验证工具
 
-**从 GitHub 下载源码时**，选择 `main` 分支。当前交付版本为 **0.5.4**，包含 2026 年 12 月 22 日的重构与验收修复。解压源码后，在仓库根目录用 Node.js 22 或更高版本执行以下命令，生成可安装的 Skill 及批测附件。
+**从 GitHub 下载源码时**，选择 `main` 分支。当前交付版本为 **0.6.0**，支持自动同步和锁定批测仓库。解压源码后，在仓库根目录用 Node.js 22 或更高版本执行以下命令，生成可安装的 Skill 及批测附件。
 
 ```powershell
 npm ci
@@ -8,7 +8,7 @@ npm run package:skill
 .\releases\run_batch_100.ps1 -SkillDirectory .\releases\arkts-smell-refactor -ListOnly
 ```
 
-在 `releases/arkts-smell-refactor/package-manifest.json` 中核对 `version`。更新源码后请重新打包。批测时使用本次生成的 Skill，避免加载本机已安装的旧版本。三个业务工程均使用 `main` 分支，批测参数见第 8 节。
+在 `releases/arkts-smell-refactor/package-manifest.json` 中核对 `version`。更新源码后请重新打包。批测时使用本次生成的 Skill，避免加载本机已安装的旧版本。批测参数和版本复现方式见第 8 节。
 
 **安装 Skill（Windows）：** 下载发行 ZIP → 完整解压 → 双击根目录的 **install.bat** → 重启 DevEco Code，在业务工程中加载 arkts-smell-refactor。需要 PATH 中可用的 Node.js **20.19+**；缺失或版本过低时会提示并结束。已有安装会自动备份升级，保留工具设置。安装和运行使用批处理及包内 JavaScript，**无需 TypeScript、npm 或开发仓库**。详见 [安装向导](skills/arkts-smell-refactor/INSTALL.txt) 和 [Skill 使用说明](skill-adapter/README.md)。
 
@@ -260,7 +260,27 @@ npm run cli -- run --task-dir "runs/prepared/feature-envy-0001-getTotalCash" --c
 
 ## 8. 发行包里的 100 条一键验证
 
-完整解压 Skill ZIP，安装 Node.js 22 或更高版本，并配置 DevEco Code 和对应 SDK。将三个源码仓库放在同一个父目录，使用 `-Workspace` 指定该目录，也可填写清单的 `workspaceRoot`。发行包默认使用同目录的 `batch-100.json`。可用 `-Dataset` 指定其他清单，`-SkillDirectory` 指定已安装的同版本 Skill。
+完整解压 Skill ZIP，在包含 `run_batch_100.ps1` 的目录使用 PowerShell。需要 Node.js 22 或更高版本。自动下载需要 Git 和 GitHub 仓库读取权限。先验证输入，再配置 DevEco Code 和 SDK 并开始重构。
+
+```powershell
+.\run_batch_100.ps1 -RepoRoot D:\ar -PrepareOnly
+.\run_batch_100.ps1 -RepoRoot D:\ar -Jobs 3 -NativeUI -SkipPreflight
+```
+
+| 方式 | 仓库选择 |
+| --- | --- |
+| 默认或 `-RepoMode Latest` | 未指定工作目录时，按范围只下载所需的 AGC、Photos、Settings 仓库。每次先查询各仓库的 main，按完整提交号检出，全批并发任务共用这一组版本。联网失败即停止。 |
+| `-RepoMode Pinned` | 使用随包验证过的业务提交 AGC `5a9ce01e`、Photos `2136d479`、Settings `cfe51ff`，缓存齐全时可离线准备。 |
+| `-RepoLock D:\results\batch-xxx\repos.lock.json` | 自动使用 Pinned，按上次批跑的完整提交号复现业务输入，要求清单样本和 Skill 源码摘要匹配。沿用原发行包，并显式指定所需范围、模型和并发数。 |
+| `-Workspace D:\repos` 或清单中设置 `workspaceRoot` | 默认使用 Local，仅访问已有工程。显式选择 Latest 或 Pinned 可覆盖清单中的目录，不能同时传入 `-Workspace`。非内置仓库请使用 Local。 |
+
+`-RepoRoot` 默认是用户目录下的 `.arkts-batch`。建议选空间充足的短路径。Git 对象保存在 `cache`，每批创建独立工作树。结束时回收干净的工作树，有未提交修改或待恢复事务时会保留。首次拉取可能需要数分钟。自动模式在原有计时开始前核对目标及克隆对端的固定片段，并用验收的测试选择逻辑检查业务测试。缺失时停止，详见批次目录的 `inputs.json`。即使使用 `-SkipPreflight` 也保留这项检查。单独使用 `-PrepareOnly` 只验证输入，不运行编译、设备测试或模型。`-ListOnly` 和 `-Recover` 不同步仓库。
+
+每批生成 `repos.lock.json`，记录业务提交、工具版本、数据集和 Skill 摘要及运行参数。Local 的非 Git 目录没有可重放的提交号，未提交的本地修改也不会写入锁文件。数据集里的 `commitHash` 是历史标注信息。批跑沿用随包的 `batch-100.json` 和检测运行时，避免独立升级导致口径变化。可用 `-Dataset` 指定其他清单，`-SkillDirectory` 指定已安装的同版本 Skill。
+
+Latest 会对比工具 main 和打包时的 Git 提交。源码 ZIP 缺少 Git 信息时会显示提交未知。需要升级时单独执行 `.\run_batch_100.ps1 -UpdateTool -RepoRoot D:\ar`，从官方工具仓库 main 新建源码副本并用 npm 构建，在输出的启动脚本路径运行新版本。已有 Skill 和当前工作区保持原样。
+
+### 本地工程与预检示例
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force

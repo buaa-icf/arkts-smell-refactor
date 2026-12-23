@@ -158,7 +158,7 @@ test("PowerShell opens the Windows progress window by default with an explicit o
   const scripts = path.join(dir, "scripts"), modules = path.join(scripts, "e2e_test_skill_ver");
   fs.mkdirSync(modules, { recursive: true });
   fs.writeFileSync(path.join(scripts, "batch-100-runner.mjs"), "console.log(JSON.stringify(process.argv.slice(2)));\n");
-  for (const file of ["deveco-host.mjs", "case-evidence.mjs", "batch-preflight.mjs"])
+  for (const file of ["deveco-host.mjs", "case-evidence.mjs", "batch-preflight.mjs", "batch-repositories.mjs"])
     fs.writeFileSync(path.join(modules, file), "");
   const env = { ...process.env, ARKTS_TEST_LAUNCHER: path.resolve("tools/run_batch_100.ps1"),
     ARKTS_TEST_SKILL: dir, ARKTS_TEST_NODE: process.execPath };
@@ -177,6 +177,9 @@ test("PowerShell opens the Windows progress window by default with an explicit o
   assert(run(" -SkipPreflight").includes("--skip-preflight"));
   assert(!run(" -ShowTrace:$false").includes("--show-trace"));
   assert(!run(" -ListOnly").includes("--show-trace"));
+  const prepare = run(" -RepoMode Pinned -RepoRoot D:/cache -RepoLock D:/repos.lock.json -PrepareOnly");
+  assert.deepEqual(prepare.slice(-7), ["--repo-mode", "Pinned", "--repo-lock", "D:/repos.lock.json",
+    "--repo-root", "D:/cache", "--prepare-only"]);
   assert.deepEqual(run(" -Recover"), ["--recover"]);
 });
 

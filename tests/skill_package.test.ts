@@ -110,6 +110,7 @@ test(
     assert.ok(manifest.files["scripts/e2e_test_skill_ver/case-workflow.mjs"]);
     assert.ok(manifest.files["scripts/e2e_test_skill_ver/case-timing.mjs"]);
     assert.ok(manifest.files["scripts/e2e_test_skill_ver/batch-preflight.mjs"]);
+    assert.ok(manifest.files["scripts/e2e_test_skill_ver/batch-repositories.mjs"]);
     assert.ok(manifest.files["scripts/e2e_test_skill_ver/watch-trace.mjs"]);
     assert.ok(manifest.files["scripts/e2e_test_skill_ver/deveco-native.mjs"]);
     assert.ok(!Object.hasOwn(manifest.files, "batch-100.json"));
